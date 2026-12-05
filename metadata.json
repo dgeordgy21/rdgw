@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "rdgw-hardened",
+  "description": "Hardened Remote Desktop Gateway (MS-TSGU) server in Go with Docker Compose.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

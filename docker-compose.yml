@@ -1,0 +1,17 @@
+services:
+  rdgw:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      RDGW_LISTEN: "0.0.0.0:13389"
+      RDGW_CREDENTIALS: "${RDGW_CREDENTIALS:?RDGW_CREDENTIALS doit etre defini dans .env}"
+      RDGW_ALLOW_TARGETS: "${RDGW_ALLOW_TARGETS:-}"
+    ports:
+      - "127.0.0.1:13389:13389"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
