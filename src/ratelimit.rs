@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ struct IpState {
     failures: u32,
     failure_window_start: Instant,
     locked_until: Option<Instant>,
+    lru_seq: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -20,12 +21,106 @@ struct UserState {
     window_start: Instant,
     failures: u32,
     locked_until: Option<Instant>,
+    lru_seq: u64,
 }
 
 #[derive(Default)]
 struct RateLimitInner {
+    next_seq: u64,
     ips: HashMap<IpAddr, IpState>,
+    ip_lru: BTreeMap<u64, IpAddr>,
     users: HashMap<String, UserState>,
+    user_lru: BTreeMap<u64, String>,
+}
+
+impl RateLimitInner {
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn touch_ip(&mut self, ip: IpAddr, now: Instant) -> &mut IpState {
+        let seq = self.alloc_seq();
+        if let Some(existing) = self.ips.get_mut(&ip) {
+            self.ip_lru.remove(&existing.lru_seq);
+            existing.lru_seq = seq;
+            self.ip_lru.insert(seq, ip);
+            return self.ips.get_mut(&ip).unwrap();
+        }
+        self.ip_lru.insert(seq, ip);
+        self.ips.entry(ip).or_insert(IpState {
+            window_start: now,
+            request_count: 0,
+            failures: 0,
+            failure_window_start: now,
+            locked_until: None,
+            lru_seq: seq,
+        })
+    }
+
+    fn evict_ips_if_full(&mut self, max_entries: usize, now: Instant, window: Duration) {
+        if self.ips.len() < max_entries {
+            return;
+        }
+        self.ips.retain(|_, v| {
+            v.locked_until.is_some_and(|u| now < u) || now.duration_since(v.window_start) < window
+        });
+        self.ip_lru.retain(|_, k| self.ips.contains_key(k));
+
+        while self.ips.len() >= max_entries {
+            // Prefer evicting the oldest unlocked IP so active bans cannot be flushed by a flood.
+            let candidate = self
+                .ip_lru
+                .iter()
+                .find(|(_, ip)| {
+                    self.ips
+                        .get(*ip)
+                        .is_none_or(|st| st.locked_until.is_none_or(|u| now >= u))
+                })
+                .map(|(seq, ip)| (*seq, *ip))
+                .or_else(|| self.ip_lru.iter().next().map(|(seq, ip)| (*seq, *ip)));
+
+            let Some((seq, ip)) = candidate else {
+                break;
+            };
+            self.ip_lru.remove(&seq);
+            self.ips.remove(&ip);
+        }
+    }
+
+    fn evict_users_if_full(&mut self, max_entries: usize, now: Instant, window: Duration) {
+        if self.users.len() < max_entries {
+            return;
+        }
+        self.users.retain(|_, v| {
+            v.locked_until.is_some_and(|u| now < u) || now.duration_since(v.window_start) < window
+        });
+        self.user_lru.retain(|_, k| self.users.contains_key(k));
+
+        while self.users.len() >= max_entries {
+            let candidate = self
+                .user_lru
+                .iter()
+                .find(|(_, user)| {
+                    self.users
+                        .get(user.as_str())
+                        .is_none_or(|st| st.locked_until.is_none_or(|u| now >= u))
+                })
+                .map(|(seq, user)| (*seq, user.clone()))
+                .or_else(|| {
+                    self.user_lru
+                        .iter()
+                        .next()
+                        .map(|(seq, user)| (*seq, user.clone()))
+                });
+
+            let Some((seq, user)) = candidate else {
+                break;
+            };
+            self.user_lru.remove(&seq);
+            self.users.remove(&user);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +132,7 @@ pub struct FailureRecord {
 
 pub struct AuthRateLimiter {
     max_failures: u32,
+    max_entries: usize,
     window: Duration,
     lockout: Duration,
     inner: Mutex<RateLimitInner>,
@@ -44,8 +140,18 @@ pub struct AuthRateLimiter {
 
 impl AuthRateLimiter {
     pub fn new(max_failures: u32, window: Duration, lockout: Duration) -> Self {
+        Self::with_max_entries(max_failures, window, lockout, MAX_TRACKED_ENTRIES)
+    }
+
+    pub fn with_max_entries(
+        max_failures: u32,
+        window: Duration,
+        lockout: Duration,
+        max_entries: usize,
+    ) -> Self {
         Self {
             max_failures,
+            max_entries: max_entries.max(1),
             window,
             lockout,
             inner: Mutex::new(RateLimitInner::default()),
@@ -55,15 +161,11 @@ impl AuthRateLimiter {
     pub fn check_ip_allowed(&self, ip: IpAddr) -> Result<(), u64> {
         let now = Instant::now();
         let mut guard = self.inner.lock().expect("ratelimit mutex poisoned");
-        Self::prune_if_needed(&mut guard, now, self.window);
+        if !guard.ips.contains_key(&ip) {
+            guard.evict_ips_if_full(self.max_entries, now, self.window);
+        }
 
-        let entry = guard.ips.entry(ip).or_insert(IpState {
-            window_start: now,
-            request_count: 0,
-            failures: 0,
-            failure_window_start: now,
-            locked_until: None,
-        });
+        let entry = guard.touch_ip(ip, now);
 
         if let Some(until) = entry.locked_until {
             if now < until {
@@ -110,52 +212,68 @@ impl AuthRateLimiter {
     pub fn record_auth_failure(&self, ip: IpAddr, username: Option<&str>) -> FailureRecord {
         let now = Instant::now();
         let mut guard = self.inner.lock().expect("ratelimit mutex poisoned");
-        Self::prune_if_needed(&mut guard, now, self.window);
-
-        let ip_entry = guard.ips.entry(ip).or_insert(IpState {
-            window_start: now,
-            request_count: 0,
-            failures: 0,
-            failure_window_start: now,
-            locked_until: None,
-        });
-
-        if now.duration_since(ip_entry.failure_window_start) >= self.window {
-            ip_entry.failure_window_start = now;
-            ip_entry.failures = 0;
+        let inner = &mut *guard;
+        if !inner.ips.contains_key(&ip) {
+            inner.evict_ips_if_full(self.max_entries, now, self.window);
         }
-        ip_entry.failures = ip_entry.failures.saturating_add(1);
-        let ip_failures = ip_entry.failures;
 
+        let max_failures = self.max_failures;
+        let window = self.window;
+        let lockout = self.lockout;
+
+        let ip_failures;
         let mut locked_for_secs = None;
-        if ip_entry.failures >= self.max_failures {
-            ip_entry.locked_until = Some(now + self.lockout);
-            locked_for_secs = Some(self.lockout.as_secs());
+        {
+            let ip_entry = inner.touch_ip(ip, now);
+            if now.duration_since(ip_entry.failure_window_start) >= window {
+                ip_entry.failure_window_start = now;
+                ip_entry.failures = 0;
+            }
+            ip_entry.failures = ip_entry.failures.saturating_add(1);
+            ip_failures = ip_entry.failures;
+
+            if ip_entry.failures >= max_failures {
+                ip_entry.locked_until = Some(now + lockout);
+                locked_for_secs = Some(lockout.as_secs());
+            }
         }
 
-        if let Some(user) = username {
-            if !user.is_empty() && guard.users.len() < MAX_TRACKED_ENTRIES {
-                let user_entry = guard.users.entry(user.to_string()).or_insert(UserState {
-                    window_start: now,
-                    failures: 0,
-                    locked_until: None,
-                });
-                if now.duration_since(user_entry.window_start) >= self.window {
+        if let Some(user) = username.filter(|u| !u.is_empty()) {
+            if !inner.users.contains_key(user) {
+                inner.evict_users_if_full(self.max_entries, now, window);
+            }
+            let seq = inner.alloc_seq();
+            if let Some(user_entry) = inner.users.get_mut(user) {
+                inner.user_lru.remove(&user_entry.lru_seq);
+                user_entry.lru_seq = seq;
+                inner.user_lru.insert(seq, user.to_string());
+                if now.duration_since(user_entry.window_start) >= window {
                     user_entry.window_start = now;
                     user_entry.failures = 0;
                 }
                 user_entry.failures = user_entry.failures.saturating_add(1);
-                let user_threshold = self.max_failures.saturating_mul(2);
+                let user_threshold = max_failures.saturating_mul(2);
                 if user_entry.failures >= user_threshold {
-                    let user_lockout = Duration::from_secs(60).min(self.lockout);
+                    let user_lockout = Duration::from_secs(60).min(lockout);
                     user_entry.locked_until = Some(now + user_lockout);
                 }
+            } else {
+                inner.user_lru.insert(seq, user.to_string());
+                inner.users.insert(
+                    user.to_string(),
+                    UserState {
+                        window_start: now,
+                        failures: 1,
+                        locked_until: None,
+                        lru_seq: seq,
+                    },
+                );
             }
         }
 
         FailureRecord {
             ip_failures,
-            max_failures: self.max_failures,
+            max_failures,
             locked_for_secs,
         }
     }
@@ -166,27 +284,8 @@ impl AuthRateLimiter {
             ip_entry.failures = 0;
             ip_entry.locked_until = None;
         }
-        guard.users.remove(username);
-    }
-
-    fn prune_if_needed(inner: &mut RateLimitInner, now: Instant, window: Duration) {
-        if inner.ips.len() >= MAX_TRACKED_ENTRIES {
-            inner.ips.retain(|_, v| {
-                v.locked_until.is_some_and(|u| now < u)
-                    || now.duration_since(v.window_start) < window
-            });
-            if inner.ips.len() >= MAX_TRACKED_ENTRIES {
-                inner.ips.clear();
-            }
-        }
-        if inner.users.len() >= MAX_TRACKED_ENTRIES {
-            inner.users.retain(|_, v| {
-                v.locked_until.is_some_and(|u| now < u)
-                    || now.duration_since(v.window_start) < window
-            });
-            if inner.users.len() >= MAX_TRACKED_ENTRIES {
-                inner.users.clear();
-            }
+        if let Some(removed) = guard.users.remove(username) {
+            guard.user_lru.remove(&removed.lru_seq);
         }
     }
 }
@@ -208,5 +307,25 @@ mod tests {
 
         rl.record_auth_success(ip, "alice");
         assert!(rl.check_ip_allowed(ip).is_ok());
+    }
+
+    #[test]
+    fn lru_eviction_preserves_active_bans_during_ip_flood() {
+        let rl = AuthRateLimiter::with_max_entries(3, Duration::from_secs(60), Duration::from_secs(300), 4);
+        let attacker: IpAddr = "198.51.100.1".parse().unwrap();
+
+        for _ in 0..3 {
+            rl.record_auth_failure(attacker, Some("alice"));
+        }
+        assert!(rl.check_ip_allowed(attacker).is_err());
+
+        // Flood with more distinct IPs than max_entries (4)
+        for octet in 10..20u8 {
+            let flood_ip: IpAddr = format!("203.0.113.{octet}").parse().unwrap();
+            assert!(rl.check_ip_allowed(flood_ip).is_ok());
+        }
+
+        // Banned attacker IP must remain banned
+        assert!(rl.check_ip_allowed(attacker).is_err());
     }
 }

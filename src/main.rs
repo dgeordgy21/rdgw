@@ -23,7 +23,7 @@ use hyper::service::service_fn;
 use hyper::{HeaderMap, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -98,9 +98,6 @@ async fn main() {
         sessions,
     });
 
-    let mut usernames: Vec<&str> = state.config.users.keys().map(String::as_str).collect();
-    usernames.sort_unstable();
-
     let listener = match TcpListener::bind(listen_addr).await {
         Ok(l) => l,
         Err(e) => {
@@ -110,7 +107,8 @@ async fn main() {
     };
 
     eprintln!(
-        "rdgw listening on {listen_addr} users={usernames:?} max_global={} max_per_user={} max_auth_failures={} lockout={}s basic_enabled={} debug={}",
+        "rdgw listening on {listen_addr} users_count={} max_global={} max_per_user={} max_auth_failures={} lockout={}s basic_enabled={} debug={}",
+        state.config.users.len(),
         state.config.max_global_sessions,
         state.config.max_user_sessions,
         state.config.auth_max_failures,
@@ -192,8 +190,12 @@ fn resolve_client_addr(headers: &HeaderMap, peer_ip: IpAddr, config: &Config) ->
     let xri_raw = headers.get("x-real-ip").and_then(|v| v.to_str().ok());
 
     if let Some(xff) = xff_raw {
+        let mut rightmost_valid: Option<IpAddr> = None;
         for part in xff.rsplit(',') {
             if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                if rightmost_valid.is_none() {
+                    rightmost_valid = Some(ip);
+                }
                 if !config.is_trusted_proxy(ip) {
                     return ClientAddr {
                         client_ip: ip,
@@ -203,10 +205,17 @@ fn resolve_client_addr(headers: &HeaderMap, peer_ip: IpAddr, config: &Config) ->
                 }
             }
         }
+        // If X-Forwarded-For is present and all hops are trusted, prefer its rightmost IP
+        // rather than falling back to X-Real-IP (which some proxies do not overwrite).
+        if let Some(ip) = rightmost_valid {
+            return ClientAddr {
+                client_ip: ip,
+                peer_ip,
+                missing_proxy_header: false,
+            };
+        }
     }
 
-    // Handles LAN/internal clients (e.g., 192.168.1.x) behind a trusted local proxy:
-    // nginx overwrites X-Real-IP with $remote_addr directly.
     if let Some(xri) = xri_raw {
         if let Ok(ip) = xri.trim().parse::<IpAddr>() {
             return ClientAddr {
@@ -217,23 +226,27 @@ fn resolve_client_addr(headers: &HeaderMap, peer_ip: IpAddr, config: &Config) ->
         }
     }
 
-    if let Some(xff) = xff_raw {
-        for part in xff.rsplit(',') {
-            if let Ok(ip) = part.trim().parse::<IpAddr>() {
-                return ClientAddr {
-                    client_ip: ip,
-                    peer_ip,
-                    missing_proxy_header: false,
-                };
-            }
-        }
-    }
-
     ClientAddr {
         client_ip: peer_ip,
         peer_ip,
         missing_proxy_header: true,
     }
+}
+
+fn sanitize_log_field(input: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_len));
+    for ch in input.chars() {
+        if out.len() >= max_len {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 async fn handle_http(
@@ -269,22 +282,16 @@ async fn handle_http(
         .to_string();
 
     if state.config.debug {
-        let xff = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let xri = req
-            .headers()
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+        let path_safe = sanitize_log_field(req.uri().path(), 128);
+        let conn_safe = sanitize_log_field(&conn_id, 64);
+        let upgrade_safe = sanitize_log_field(
+            req.headers().get(UPGRADE).and_then(|v| v.to_str().ok()).unwrap_or(""),
+            32,
+        );
         eprintln!(
-            "[DEBUG] http {method} {} client_ip={} peer_ip={} xff={xff:?} xri={xri:?} conn_id={conn_id:?} upgrade={:?} has_auth={}",
-            req.uri().path(),
+            "[DEBUG] http {method} {path_safe:?} client_ip={} peer_ip={} conn_id={conn_safe:?} upgrade={upgrade_safe:?} has_auth={}",
             addr.client_ip,
             addr.peer_ip,
-            req.headers().get(UPGRADE).and_then(|v| v.to_str().ok()).unwrap_or(""),
             req.headers().contains_key(hyper::header::AUTHORIZATION)
         );
     }
@@ -307,22 +314,22 @@ async fn handle_http(
         .map(str::to_string);
 
     if matches!(method.as_str(), "RDG_IN_DATA" | "RPC_IN_DATA") {
-        let mut authed_user: Option<String> = None;
-        if let Some(hdr) = auth_header.as_deref() {
-            match state
-                .auth
-                .authenticate_header(addr.client_ip, addr.peer_ip, &conn_id, Some(hdr))
-            {
-                AuthOutcome::Authenticated(user) => authed_user = Some(user),
-                AuthOutcome::Challenge(cha) => return unauth_response(Some(&cha), state.config.allow_basic),
-                AuthOutcome::Unauthorized => return unauth_response(None, state.config.allow_basic),
-                AuthOutcome::RateLimited(secs) => return rate_limited_response(secs),
-            }
-        }
+        let authed_user = match state.auth.authenticate_header(
+            addr.client_ip,
+            addr.peer_ip,
+            &conn_id,
+            "IN",
+            auth_header.as_deref(),
+        ) {
+            AuthOutcome::Authenticated(user) => user,
+            AuthOutcome::Challenge(cha) => return unauth_response(Some(&cha), state.config.allow_basic),
+            AuthOutcome::Unauthorized => return unauth_response(None, state.config.allow_basic),
+            AuthOutcome::RateLimited(secs) => return rate_limited_response(secs),
+        };
 
         let claimed = match state
             .sessions
-            .claim_in(&conn_id, authed_user.as_deref(), addr.client_ip, Duration::from_secs(2))
+            .claim_in(&conn_id, &authed_user, addr.client_ip, Duration::from_secs(2))
             .await
         {
             Ok(c) => c,
@@ -362,6 +369,8 @@ async fn handle_http(
                 client_ip,
                 session_id.clone(),
                 debug,
+                None,
+                None,
             )
             .await
             {
@@ -386,6 +395,7 @@ async fn handle_http(
         addr.client_ip,
         addr.peer_ip,
         &conn_id,
+        "OUT",
         auth_header.as_deref(),
     ) {
         AuthOutcome::Authenticated(user) => user,
@@ -447,19 +457,34 @@ async fn handle_http(
             };
             let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
             let (mut ws_tx, ws_rx) = ws.split();
+            let ws_activity = Arc::new(Notify::new());
+            let ws_dead = Arc::new(Notify::new());
+            let ws_activity_writer = Arc::clone(&ws_activity);
+            let ws_dead_writer = Arc::clone(&ws_dead);
 
             let writer_task = tokio::spawn(async move {
                 let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+                let mut missed_pongs: u32 = 0;
                 loop {
                     tokio::select! {
                         _ = ping_interval.tick() => {
-                            if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            missed_pongs += 1;
+                            if missed_pongs > 6 {
+                                ws_dead_writer.notify_one();
                                 break;
                             }
+                            if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                ws_dead_writer.notify_one();
+                                break;
+                            }
+                        }
+                        _ = ws_activity_writer.notified() => {
+                            missed_pongs = 0;
                         }
                         maybe_chunk = out_rx.recv() => {
                             let Some(chunk) = maybe_chunk else { break; };
                             if ws_tx.send(Message::Binary(chunk.to_vec().into())).await.is_err() {
+                                ws_dead_writer.notify_one();
                                 break;
                             }
                         }
@@ -475,6 +500,8 @@ async fn handle_http(
                 client_ip,
                 session_id,
                 debug,
+                Some(ws_activity),
+                Some(ws_dead),
             )
             .await
             {
@@ -685,5 +712,12 @@ mod tests {
         hop_headers.insert("x-real-ip", HeaderValue::from_static("172.19.0.1"));
         let resolved = resolve_client_addr(&hop_headers, "192.168.1.253".parse().unwrap(), &specific_cfg);
         assert_eq!(resolved.client_ip, "192.168.1.50".parse::<IpAddr>().unwrap());
+
+        // Spoofed X-Real-IP cannot override X-Forwarded-For when all XFF entries are trusted
+        let mut spoof_headers = HeaderMap::new();
+        spoof_headers.insert("x-forwarded-for", HeaderValue::from_static("192.168.1.25"));
+        spoof_headers.insert("x-real-ip", HeaderValue::from_static("8.8.8.8"));
+        let spoof_res = resolve_client_addr(&spoof_headers, "172.18.0.2".parse().unwrap(), &cfg);
+        assert_eq!(spoof_res.client_ip, "192.168.1.25".parse::<IpAddr>().unwrap());
     }
 }

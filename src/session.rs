@@ -124,7 +124,7 @@ impl SessionManager {
     pub async fn claim_in(
         &self,
         id: &str,
-        owner: Option<&str>,
+        owner: &str,
         client_ip: IpAddr,
         timeout: Duration,
     ) -> Result<ClaimedSession, SessionError> {
@@ -137,11 +137,7 @@ impl SessionManager {
             let notify = {
                 let mut guard = self.inner.lock().expect("session mutex poisoned");
                 if let Some(entry) = guard.sessions.get_mut(id) {
-                    if let Some(expected_owner) = owner {
-                        if entry.owner != expected_owner {
-                            return Err(SessionError::OwnerMismatch);
-                        }
-                    } else if entry.client_ip != client_ip {
+                    if entry.owner != owner || entry.client_ip != client_ip {
                         return Err(SessionError::OwnerMismatch);
                     }
 
@@ -220,13 +216,18 @@ mod tests {
 
         let other_ip: IpAddr = "203.0.113.99".parse().unwrap();
         assert_eq!(
-            mgr.claim_in(id1, None, other_ip, Duration::from_millis(20)).await.err(),
+            mgr.claim_in(id1, "alice", other_ip, Duration::from_millis(20)).await.err(),
+            Some(SessionError::OwnerMismatch)
+        );
+        // Same NAT IP but different authenticated user must also be rejected
+        assert_eq!(
+            mgr.claim_in(id1, "bob", ip, Duration::from_millis(20)).await.err(),
             Some(SessionError::OwnerMismatch)
         );
 
-        assert!(mgr.claim_in(id1, None, ip, Duration::from_millis(20)).await.is_ok());
+        assert!(mgr.claim_in(id1, "alice", ip, Duration::from_millis(20)).await.is_ok());
         assert_eq!(
-            mgr.claim_in(id1, None, ip, Duration::from_millis(20)).await.err(),
+            mgr.claim_in(id1, "alice", ip, Duration::from_millis(20)).await.err(),
             Some(SessionError::AlreadyClaimed)
         );
 

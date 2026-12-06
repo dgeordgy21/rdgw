@@ -72,9 +72,15 @@ pub fn is_valid_hostname(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
     }
-    !host
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '@'))
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
 }
 
 pub async fn resolve_and_validate_target(
@@ -162,5 +168,21 @@ mod tests {
         assert!(resolve_and_validate_target(&allow, "0.0.0.0", 3389)
             .await
             .is_err());
+    }
+
+    #[test]
+    fn enforces_rfc1123_hostnames() {
+        assert!(is_valid_hostname("rdp-srv.internal"));
+        assert!(is_valid_hostname("192.168.1.50"));
+        assert!(is_valid_hostname("win11-pc01"));
+
+        assert!(!is_valid_hostname(""));
+        assert!(!is_valid_hostname("*.internal"));
+        assert!(!is_valid_hostname("host;id"));
+        assert!(!is_valid_hostname("host?name"));
+        assert!(!is_valid_hostname("-bad.host"));
+        assert!(!is_valid_hostname("bad-.host"));
+        assert!(!is_valid_hostname("a..b"));
+        assert!(!is_valid_hostname("host/path"));
     }
 }

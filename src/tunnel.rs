@@ -1,5 +1,7 @@
 use std::io;
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -10,7 +12,8 @@ use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -20,6 +23,8 @@ pub const MAX_HTTP_PACKET_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
 const MAX_WS_MESSAGE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 const MAX_RDP_READ_BUFFER: usize = 256 * 1024;
 const MAX_CHANNELS_PER_TUNNEL: usize = 5;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const UDP_PORT: u16 = 3391;
 
 pub enum InboundSource {
@@ -31,14 +36,16 @@ struct PacketReader {
     source: InboundSource,
     buf: BytesMut,
     eof: bool,
+    ws_activity: Option<Arc<Notify>>,
 }
 
 impl PacketReader {
-    fn new(source: InboundSource) -> Self {
+    fn new(source: InboundSource, ws_activity: Option<Arc<Notify>>) -> Self {
         Self {
             source,
             buf: BytesMut::with_capacity(8192),
             eof: false,
+            ws_activity,
         }
     }
 
@@ -72,6 +79,9 @@ impl PacketReader {
                     let msg = msg_res.map_err(|e| io::Error::other(format!("websocket read error: {e}")))?;
                     match msg {
                         Message::Binary(data) => {
+                            if let Some(notify) = &self.ws_activity {
+                                notify.notify_one();
+                            }
                             let slice: &[u8] = data.as_ref();
                             if slice.len() > MAX_WS_MESSAGE_SIZE {
                                 return Err(io::Error::new(
@@ -88,7 +98,12 @@ impl PacketReader {
                             self.eof = true;
                             return Ok(false);
                         }
-                        Message::Ping(_) | Message::Pong(_) => continue,
+                        Message::Ping(_) | Message::Pong(_) => {
+                            if let Some(notify) = &self.ws_activity {
+                                notify.notify_one();
+                            }
+                            continue;
+                        }
                         _ => {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -168,6 +183,31 @@ fn parse_channel_target(body: &[u8]) -> io::Result<(String, u16)> {
     Ok((host.trim().to_string(), port))
 }
 
+async fn wait_notify(notify: Option<&Notify>) {
+    match notify {
+        Some(n) => n.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn read_packet_with_timeout(
+    reader: &mut PacketReader,
+    timeout_dur: Duration,
+    ws_dead: Option<&Notify>,
+) -> io::Result<(u8, Bytes)> {
+    tokio::select! {
+        _ = wait_notify(ws_dead) => {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "websocket keepalive timeout"))
+        }
+        res = tokio::time::timeout(timeout_dur, reader.read_packet()) => {
+            match res {
+                Ok(pkt) => pkt,
+                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "tunnel idle timeout")),
+            }
+        }
+    }
+}
+
 pub async fn run_tunnel(
     source: InboundSource,
     out_tx: mpsc::Sender<Bytes>,
@@ -176,11 +216,13 @@ pub async fn run_tunnel(
     client_ip: IpAddr,
     conn_id: String,
     debug: bool,
+    ws_activity: Option<Arc<Notify>>,
+    ws_dead: Option<Arc<Notify>>,
 ) -> io::Result<()> {
-    let mut reader = PacketReader::new(source);
+    let mut reader = PacketReader::new(source, ws_activity);
 
     // 1. HTTP_HANDSHAKE_REQUEST (0x01) -> HTTP_HANDSHAKE_RESPONSE (0x02)
-    let (ptype, _) = reader.read_packet().await?;
+    let (ptype, _) = read_packet_with_timeout(&mut reader, HANDSHAKE_TIMEOUT, ws_dead.as_deref()).await?;
     if ptype != 0x01 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -196,7 +238,7 @@ pub async fn run_tunnel(
     write_http_packet(&out_tx, 0x02, &handshake_resp).await?;
 
     // 2. HTTP_TUNNEL_CREATE_REQUEST (0x04) -> HTTP_TUNNEL_CREATE_RESPONSE (0x05)
-    let (ptype, _) = reader.read_packet().await?;
+    let (ptype, _) = read_packet_with_timeout(&mut reader, HANDSHAKE_TIMEOUT, ws_dead.as_deref()).await?;
     if ptype != 0x04 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -214,7 +256,7 @@ pub async fn run_tunnel(
     write_http_packet(&out_tx, 0x05, &tunnel_resp).await?;
 
     // 3. HTTP_TUNNEL_AUTH_REQUEST (0x06) -> HTTP_TUNNEL_AUTH_RESPONSE (0x07)
-    let (ptype, _) = reader.read_packet().await?;
+    let (ptype, _) = read_packet_with_timeout(&mut reader, HANDSHAKE_TIMEOUT, ws_dead.as_deref()).await?;
     if ptype != 0x06 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -234,7 +276,14 @@ pub async fn run_tunnel(
     // 4. Channel loop (1 active RDP channel at a time, capped against target brute-force)
     let mut channel_count = 0usize;
     loop {
-        let (ptype, body) = reader.read_packet().await?;
+        let (ptype, body) = match read_packet_with_timeout(&mut reader, TUNNEL_IDLE_TIMEOUT, ws_dead.as_deref()).await {
+            Ok(pkt) => pkt,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                eprintln!("[SESSION] IDLE_TIMEOUT client_ip={client_ip} user={username:?} conn_id={conn_id}");
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if ptype != 0x08 {
             return Ok(());
         }
@@ -286,6 +335,9 @@ pub async fn run_tunnel(
 
         let (mut rdp_read, mut rdp_write) = rdp_stream.into_split();
         let out_tx_clone = out_tx.clone();
+        let tunnel_start = Instant::now();
+        let last_activity_ms = Arc::new(AtomicU64::new(0));
+        let last_activity_rdp = Arc::clone(&last_activity_ms);
 
         let mut rdp_to_out = tokio::spawn(async move {
             let mut stuck = BytesMut::with_capacity(65536);
@@ -295,6 +347,7 @@ pub async fn run_tunnel(
                 if n == 0 {
                     return Ok::<(), io::Error>(());
                 }
+                last_activity_rdp.store(tunnel_start.elapsed().as_millis() as u64, Ordering::Relaxed);
                 if stuck.len().saturating_add(n) > MAX_RDP_READ_BUFFER {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -331,9 +384,31 @@ pub async fn run_tunnel(
             }
         });
 
+        let idle_sleep = tokio::time::sleep(TUNNEL_IDLE_TIMEOUT);
+        tokio::pin!(idle_sleep);
         let mut channel_closed = false;
         while !channel_closed {
             tokio::select! {
+                _ = wait_notify(ws_dead.as_deref()) => {
+                    rdp_to_out.abort();
+                    let _ = rdp_write.shutdown().await;
+                    eprintln!("[SESSION] WS_KEEPALIVE_TIMEOUT client_ip={client_ip} user={username:?} conn_id={conn_id}");
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "websocket keepalive timeout"));
+                }
+                _ = &mut idle_sleep => {
+                    let last_ms = last_activity_ms.load(Ordering::Relaxed);
+                    let now_ms = tunnel_start.elapsed().as_millis() as u64;
+                    let elapsed = Duration::from_millis(now_ms.saturating_sub(last_ms));
+                    if elapsed >= TUNNEL_IDLE_TIMEOUT {
+                        rdp_to_out.abort();
+                        let _ = rdp_write.shutdown().await;
+                        eprintln!("[SESSION] IDLE_TIMEOUT client_ip={client_ip} user={username:?} conn_id={conn_id}");
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "tunnel idle timeout"));
+                    }
+                    idle_sleep
+                        .as_mut()
+                        .reset(Instant::now() + TUNNEL_IDLE_TIMEOUT.saturating_sub(elapsed));
+                }
                 res = &mut rdp_to_out => {
                     if debug {
                         eprintln!("[DEBUG] rdp_to_out finished client_ip={client_ip} user={username:?} conn_id={conn_id}");
@@ -345,6 +420,8 @@ pub async fn run_tunnel(
                     }
                 }
                 pkt = reader.read_packet() => {
+                    last_activity_ms.store(tunnel_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    idle_sleep.as_mut().reset(Instant::now() + TUNNEL_IDLE_TIMEOUT);
                     let (ptype, body) = match pkt {
                         Ok(p) => p,
                         Err(e) => {

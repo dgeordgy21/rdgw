@@ -17,6 +17,8 @@ use crate::ratelimit::AuthRateLimiter;
 
 const CHALLENGE_TTL: Duration = Duration::from_secs(30);
 const MAX_PENDING_CHALLENGES: usize = 1024;
+const MAX_PENDING_PER_IP: usize = 5;
+const DUMMY_PASSWORD: &str = "rdgw-constant-time-dummy-password-32b";
 const NTLM_SIGNATURE: &[u8; 8] = b"NTLMSSP\0";
 const NTLM_MSG_NEGOTIATE: u32 = 1;
 const NTLM_MSG_AUTHENTICATE: u32 = 3;
@@ -40,7 +42,7 @@ pub struct AuthService {
     allow_basic: bool,
     debug: bool,
     ratelimit: Arc<AuthRateLimiter>,
-    pending: Mutex<HashMap<(IpAddr, String), PendingChallenge>>,
+    pending: Mutex<HashMap<(&'static str, IpAddr, String), PendingChallenge>>,
 }
 
 impl AuthService {
@@ -59,6 +61,7 @@ impl AuthService {
         client_ip: IpAddr,
         peer_ip: IpAddr,
         conn_id: &str,
+        scope: &'static str,
         auth_header: Option<&str>,
     ) -> AuthOutcome {
         if let Err(retry_after) = self.ratelimit.check_ip_allowed(client_ip) {
@@ -93,10 +96,10 @@ impl AuthService {
         }
 
         if scheme.eq_ignore_ascii_case("NTLM") {
-            return self.handle_ntlm(client_ip, peer_ip, conn_id, "NTLM", token);
+            return self.handle_ntlm(client_ip, peer_ip, conn_id, scope, "NTLM", token);
         }
         if scheme.eq_ignore_ascii_case("Negotiate") {
-            return self.handle_ntlm(client_ip, peer_ip, conn_id, "Negotiate", token);
+            return self.handle_ntlm(client_ip, peer_ip, conn_id, scope, "Negotiate", token);
         }
         if scheme.eq_ignore_ascii_case("Basic") {
             if self.allow_basic {
@@ -142,14 +145,17 @@ impl AuthService {
             );
             return AuthOutcome::RateLimited(retry_after);
         }
-        if let Some(expected) = self.users.get(user) {
-            if pass.as_bytes().ct_eq(expected.as_bytes()).into() {
-                self.ratelimit.record_auth_success(client_ip, user);
-                eprintln!(
-                    "[AUTH] OK method=Basic client_ip={client_ip} peer_ip={peer_ip} user={user:?} conn_id={conn_id}"
-                );
-                return AuthOutcome::Authenticated(user.to_string());
-            }
+        let (user_exists, expected_bytes): (bool, &[u8]) = match self.users.get(user) {
+            Some(expected) => (true, expected.as_bytes()),
+            None => (false, DUMMY_PASSWORD.as_bytes()),
+        };
+        let password_matches: bool = pass.as_bytes().ct_eq(expected_bytes).into();
+        if user_exists && password_matches {
+            self.ratelimit.record_auth_success(client_ip, user);
+            eprintln!(
+                "[AUTH] OK method=Basic client_ip={client_ip} peer_ip={peer_ip} user={user:?} conn_id={conn_id}"
+            );
+            return AuthOutcome::Authenticated(user.to_string());
         }
         self.fail_and_maybe_ban(
             client_ip,
@@ -165,6 +171,7 @@ impl AuthService {
         client_ip: IpAddr,
         peer_ip: IpAddr,
         conn_id: &str,
+        scope: &'static str,
         scheme: &str,
         token: &str,
     ) -> AuthOutcome {
@@ -189,8 +196,8 @@ impl AuthService {
 
         let msg_type = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
         match msg_type {
-            NTLM_MSG_NEGOTIATE => self.ntlm_type1(client_ip, peer_ip, conn_id, scheme, data),
-            NTLM_MSG_AUTHENTICATE => self.ntlm_type3(client_ip, peer_ip, conn_id, scheme, data),
+            NTLM_MSG_NEGOTIATE => self.ntlm_type1(client_ip, peer_ip, conn_id, scope, scheme, data),
+            NTLM_MSG_AUTHENTICATE => self.ntlm_type3(client_ip, peer_ip, conn_id, scope, scheme, data),
             _ => self.fail_and_maybe_ban(
                 client_ip,
                 peer_ip,
@@ -206,6 +213,7 @@ impl AuthService {
         client_ip: IpAddr,
         peer_ip: IpAddr,
         conn_id: &str,
+        scope: &'static str,
         scheme: &str,
         token_bytes: Vec<u8>,
     ) -> AuthOutcome {
@@ -255,6 +263,7 @@ impl AuthService {
 
         let challenge_b64 = BASE64.encode(&output[0].buffer);
         self.store_pending(
+            scope,
             client_ip,
             conn_id.to_string(),
             PendingChallenge {
@@ -266,7 +275,7 @@ impl AuthService {
 
         if self.debug {
             eprintln!(
-                "[DEBUG] auth {scheme}: Type 1 -> Type 2 challenge client_ip={client_ip} peer_ip={peer_ip} conn_id={conn_id}"
+                "[DEBUG] auth {scheme}({scope}): Type 1 -> Type 2 challenge client_ip={client_ip} peer_ip={peer_ip} conn_id={conn_id}"
             );
         }
         AuthOutcome::Challenge(format!("{scheme} {challenge_b64}"))
@@ -277,10 +286,11 @@ impl AuthService {
         client_ip: IpAddr,
         peer_ip: IpAddr,
         conn_id: &str,
+        scope: &'static str,
         scheme: &str,
         token_bytes: Vec<u8>,
     ) -> AuthOutcome {
-        let Some(mut pending) = self.take_pending(client_ip, conn_id) else {
+        let Some(mut pending) = self.take_pending(scope, client_ip, conn_id) else {
             return self.fail_and_maybe_ban(
                 client_ip,
                 peer_ip,
@@ -377,19 +387,14 @@ impl AuthService {
             return AuthOutcome::RateLimited(retry_after);
         }
 
-        let Some(expected_password) = self.users.get(&lookup_key) else {
-            return self.fail_and_maybe_ban(
-                client_ip,
-                peer_ip,
-                conn_id,
-                Some(&lookup_key),
-                "unknown user",
-            );
+        let (user_exists, candidate_password) = match self.users.get(&lookup_key) {
+            Some(expected) => (true, expected.as_str()),
+            None => (false, DUMMY_PASSWORD),
         };
 
         let auth_id = AuthIdentity {
             username: names.username,
-            password: expected_password.as_str().to_string().into(),
+            password: candidate_password.to_string().into(),
         };
 
         if let Err(e) = pending.ntlm.custom_set_auth_identity(auth_id) {
@@ -403,13 +408,20 @@ impl AuthService {
         }
 
         match pending.ntlm.complete_auth_token(&mut []) {
-            Ok(SecurityStatus::Ok) => {
+            Ok(SecurityStatus::Ok) if user_exists => {
                 self.ratelimit.record_auth_success(client_ip, &lookup_key);
                 eprintln!(
                     "[AUTH] OK method={scheme} client_ip={client_ip} peer_ip={peer_ip} user={lookup_key:?} domain={wire_domain:?} conn_id={conn_id}"
                 );
                 AuthOutcome::Authenticated(lookup_key)
             }
+            Ok(SecurityStatus::Ok) => self.fail_and_maybe_ban(
+                client_ip,
+                peer_ip,
+                conn_id,
+                Some(&lookup_key),
+                "authentication failed",
+            ),
             Ok(other) => self.fail_and_maybe_ban(
                 client_ip,
                 peer_ip,
@@ -451,21 +463,54 @@ impl AuthService {
         AuthOutcome::Unauthorized
     }
 
-    fn store_pending(&self, client_ip: IpAddr, conn_id: String, entry: PendingChallenge) {
+    fn store_pending(
+        &self,
+        scope: &'static str,
+        client_ip: IpAddr,
+        conn_id: String,
+        entry: PendingChallenge,
+    ) {
         let now = Instant::now();
         let mut guard = self.pending.lock().expect("pending ntlm mutex poisoned");
         guard.retain(|_, v| now < v.expires_at);
-        if guard.len() >= MAX_PENDING_CHALLENGES {
-            return;
+        guard.remove(&(scope, client_ip, conn_id.clone()));
+
+        while guard.keys().filter(|(_, ip, _)| *ip == client_ip).count() >= MAX_PENDING_PER_IP {
+            let oldest_key = guard
+                .iter()
+                .filter(|((_, ip, _), _)| *ip == client_ip)
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone());
+            let Some(key) = oldest_key else {
+                break;
+            };
+            guard.remove(&key);
         }
-        guard.insert((client_ip, conn_id), entry);
+
+        while guard.len() >= MAX_PENDING_CHALLENGES {
+            let oldest_key = guard
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone());
+            let Some(key) = oldest_key else {
+                break;
+            };
+            guard.remove(&key);
+        }
+
+        guard.insert((scope, client_ip, conn_id), entry);
     }
 
-    fn take_pending(&self, client_ip: IpAddr, conn_id: &str) -> Option<PendingChallenge> {
+    fn take_pending(
+        &self,
+        scope: &'static str,
+        client_ip: IpAddr,
+        conn_id: &str,
+    ) -> Option<PendingChallenge> {
         let now = Instant::now();
         let mut guard = self.pending.lock().expect("pending ntlm mutex poisoned");
         guard.retain(|_, v| now < v.expires_at);
-        guard.remove(&(client_ip, conn_id.to_string()))
+        guard.remove(&(scope, client_ip, conn_id.to_string()))
     }
 }
 
@@ -529,7 +574,9 @@ mod tests {
             .unwrap();
 
         let hdr1 = format!("NTLM {}", BASE64.encode(&out1[0].buffer));
-        let AuthOutcome::Challenge(cha_hdr) = auth.authenticate_header(ip, ip, conn_id, Some(&hdr1)) else {
+        let AuthOutcome::Challenge(cha_hdr) =
+            auth.authenticate_header(ip, ip, conn_id, "OUT", Some(&hdr1))
+        else {
             panic!("expected NTLM Type 2 challenge");
         };
 
@@ -550,7 +597,7 @@ mod tests {
             .unwrap();
 
         let hdr3 = format!("NTLM {}", BASE64.encode(&out2[0].buffer));
-        auth.authenticate_header(ip, ip, conn_id, Some(&hdr3))
+        auth.authenticate_header(ip, ip, conn_id, "OUT", Some(&hdr3))
     }
 
     #[test]
@@ -569,6 +616,13 @@ mod tests {
             AuthOutcome::Authenticated(ref u) if u == "alice"
         ));
 
+        // Unknown user fails cleanly without panic or bypass
+        let other_ip: IpAddr = "198.51.100.43".parse().unwrap();
+        assert!(matches!(
+            run_client_ntlm(&auth, other_ip, cid, "unknown", "Str0ng#Pass1"),
+            AuthOutcome::Unauthorized
+        ));
+
         // Wrong passwords are strictly rejected and trigger IP ban at 3 failures
         assert!(matches!(
             run_client_ntlm(&auth, ip, cid, "alice", "wrong1"),
@@ -585,8 +639,25 @@ mod tests {
 
         // Even the real password is now blocked while IP is banned
         assert!(matches!(
-            auth.authenticate_header(ip, ip, cid, None),
+            auth.authenticate_header(ip, ip, cid, "OUT", None),
             AuthOutcome::RateLimited(_)
         ));
+    }
+
+    #[test]
+    fn caps_pending_challenges_per_ip_and_evicts_oldest() {
+        let auth = test_auth_service();
+        let ip: IpAddr = "198.51.100.77".parse().unwrap();
+        let type1_msg = BASE64.encode(b"NTLMSSP\0\x01\0\0\0\x07\x82\x08\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+        let hdr = format!("NTLM {type1_msg}");
+
+        for idx in 0..7 {
+            let cid = format!("{{00000000-0000-0000-0000-00000000000{idx}}}");
+            let res = auth.authenticate_header(ip, ip, &cid, "OUT", Some(&hdr));
+            assert!(matches!(res, AuthOutcome::Challenge(_)));
+        }
+
+        let guard = auth.pending.lock().unwrap();
+        assert_eq!(guard.len(), MAX_PENDING_PER_IP);
     }
 }
