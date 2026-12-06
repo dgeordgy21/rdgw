@@ -23,7 +23,24 @@
    docker compose up -d
    docker compose logs -f rdgw
    ```
-3. Configurer votre reverse proxy TLS vers `http://127.0.0.1:13389` en **HTTP/1.1**, sans buffering (`proxy_buffering off`, `proxy_request_buffering off`), avec timeouts longs et support WebSocket (`Upgrade` / `Connection: upgrade`).
+3. Configurer votre reverse proxy TLS vers `rdgw` (voir ci-dessous pour **Nginx Proxy Manager** et **BunkerWeb**).
+
+## Reverse proxy : Nginx Proxy Manager & BunkerWeb
+
+Des configurations prêtes à l'emploi sont fournies dans [`proxy/`](proxy/) :
+
+### Nginx Proxy Manager (`proxy/nginx-proxy-manager.conf`)
+- **Réseau** : si NPM tourne en Docker, placez `rdgw` sur le même réseau Docker externe (ou utilisez l'IP de l'hôte) et pointez vers `http://rdgw:13389`.
+- **Details** : `Websockets Support = ON`, `Block Common Exploits = OFF`.
+- **SSL** : `Force SSL = ON`, `HTTP/2 Support = OFF`.
+- **Advanced** : coller le contenu de [`proxy/nginx-proxy-manager.conf`](proxy/nginx-proxy-manager.conf) (`client_max_body_size 0`, `proxy_buffering off`, `proxy_request_buffering off`, timeouts `3600s`).
+
+### BunkerWeb (`proxy/bunkerweb.env`)
+- Appliquer les variables de [`proxy/bunkerweb.env`](proxy/bunkerweb.env) (via l'UI ou en labels `bunkerweb.*` sur le conteneur `rdgw`) :
+  - `ALLOWED_METHODS=GET|POST|HEAD|RDG_IN_DATA|RDG_OUT_DATA|RPC_IN_DATA|RPC_OUT_DATA`
+  - `HTTP2=no`, `HTTP3=no`, `MAX_CLIENT_SIZE=0`, `REVERSE_PROXY_BUFFERING=no`, `REVERSE_PROXY_WS=yes`
+  - `USE_MODSECURITY=no` et `BAD_BEHAVIOR_STATUS_CODES` sans `401` (pour ne pas bannir lors du handshake NTLM)
+  - `CUSTOM_CONF_SERVER_HTTP_rdgw=proxy_request_buffering off; proxy_read_timeout 3600s; proxy_send_timeout 3600s;`
 
 ## Configuration du client `mstsc.exe`
 
