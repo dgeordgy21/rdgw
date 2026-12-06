@@ -28,6 +28,13 @@ struct RateLimitInner {
     users: HashMap<String, UserState>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct FailureRecord {
+    pub ip_failures: u32,
+    pub max_failures: u32,
+    pub locked_for_secs: Option<u64>,
+}
+
 pub struct AuthRateLimiter {
     max_failures: u32,
     window: Duration,
@@ -100,7 +107,7 @@ impl AuthRateLimiter {
         Ok(())
     }
 
-    pub fn record_auth_failure(&self, ip: IpAddr, username: Option<&str>) -> Option<u64> {
+    pub fn record_auth_failure(&self, ip: IpAddr, username: Option<&str>) -> FailureRecord {
         let now = Instant::now();
         let mut guard = self.inner.lock().expect("ratelimit mutex poisoned");
         Self::prune_if_needed(&mut guard, now, self.window);
@@ -118,11 +125,12 @@ impl AuthRateLimiter {
             ip_entry.failures = 0;
         }
         ip_entry.failures = ip_entry.failures.saturating_add(1);
+        let ip_failures = ip_entry.failures;
 
-        let mut locked_secs = None;
+        let mut locked_for_secs = None;
         if ip_entry.failures >= self.max_failures {
             ip_entry.locked_until = Some(now + self.lockout);
-            locked_secs = Some(self.lockout.as_secs());
+            locked_for_secs = Some(self.lockout.as_secs());
         }
 
         if let Some(user) = username {
@@ -145,7 +153,11 @@ impl AuthRateLimiter {
             }
         }
 
-        locked_secs
+        FailureRecord {
+            ip_failures,
+            max_failures: self.max_failures,
+            locked_for_secs,
+        }
     }
 
     pub fn record_auth_success(&self, ip: IpAddr, username: &str) {
@@ -189,9 +201,9 @@ mod tests {
         let ip: IpAddr = "203.0.113.10".parse().unwrap();
 
         assert!(rl.check_ip_allowed(ip).is_ok());
-        assert!(rl.record_auth_failure(ip, Some("alice")).is_none());
-        assert!(rl.record_auth_failure(ip, Some("alice")).is_none());
-        assert!(rl.record_auth_failure(ip, Some("alice")).is_some());
+        assert!(rl.record_auth_failure(ip, Some("alice")).locked_for_secs.is_none());
+        assert!(rl.record_auth_failure(ip, Some("alice")).locked_for_secs.is_none());
+        assert_eq!(rl.record_auth_failure(ip, Some("alice")).locked_for_secs, Some(120));
         assert!(rl.check_ip_allowed(ip).is_err());
 
         rl.record_auth_success(ip, "alice");

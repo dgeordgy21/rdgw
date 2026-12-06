@@ -213,27 +213,23 @@ mod tests {
         let id2 = "{11111111-2222-3333-4444-555555555555}";
 
         let guard1 = mgr.register(id1, "alice", ip, tx1, false).unwrap();
-        // Second session for alice exceeds per-user quota (1)
         assert_eq!(
             mgr.register(id2, "alice", ip, tx2.clone(), false).err(),
             Some(SessionError::UserQuotaExceeded)
         );
 
-        // Wrong IP without Authorization cannot claim id1
         let other_ip: IpAddr = "203.0.113.99".parse().unwrap();
         assert_eq!(
             mgr.claim_in(id1, None, other_ip, Duration::from_millis(20)).await.err(),
             Some(SessionError::OwnerMismatch)
         );
 
-        // Same IP claims id1 once; second claim is rejected
         assert!(mgr.claim_in(id1, None, ip, Duration::from_millis(20)).await.is_ok());
         assert_eq!(
             mgr.claim_in(id1, None, ip, Duration::from_millis(20)).await.err(),
             Some(SessionError::AlreadyClaimed)
         );
 
-        // Dropping guard frees alice's quota slot immediately
         drop(guard1);
         assert!(mgr.register(id2, "alice", ip, tx2, false).is_ok());
     }

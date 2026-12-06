@@ -1,4 +1,5 @@
 use std::io;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -171,6 +172,8 @@ pub async fn run_tunnel(
     out_tx: mpsc::Sender<Bytes>,
     allowlist: TargetAllowlist,
     username: String,
+    client_ip: IpAddr,
+    conn_id: String,
     debug: bool,
 ) -> io::Result<()> {
     let mut reader = PacketReader::new(source);
@@ -238,13 +241,11 @@ pub async fn run_tunnel(
         let dial_addr = resolve_and_validate_target(&allowlist, &target_host, port)
             .await
             .map_err(|reason| {
-                eprintln!("POLICY BLOCK user={username:?} target={target_host:?}:{port} reason={reason}");
+                eprintln!(
+                    "[POLICY] BLOCKED client_ip={client_ip} user={username:?} target={target_host:?}:{port} conn_id={conn_id} reason={reason:?}"
+                );
                 io::Error::new(io::ErrorKind::PermissionDenied, reason)
             })?;
-
-        if debug {
-            eprintln!("[DEBUG] channel open user={username:?} target={target_host}:{port} resolved={dial_addr}");
-        }
 
         let mut rand_cookie = [0u8; 20];
         getrandom::fill(&mut rand_cookie)
@@ -267,9 +268,9 @@ pub async fn run_tunnel(
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RDP dial timeout"))??;
         let _ = rdp_stream.set_nodelay(true);
 
-        if debug {
-            eprintln!("[DEBUG] tcp connected to {dial_addr} user={username:?}");
-        }
+        eprintln!(
+            "[TUNNEL] OPEN client_ip={client_ip} user={username:?} target={target_host}:{port} resolved={dial_addr} conn_id={conn_id}"
+        );
 
         let (mut rdp_read, mut rdp_write) = rdp_stream.into_split();
         let out_tx_clone = out_tx.clone();
@@ -322,6 +323,9 @@ pub async fn run_tunnel(
         while !channel_closed {
             tokio::select! {
                 res = &mut rdp_to_out => {
+                    if debug {
+                        eprintln!("[DEBUG] rdp_to_out finished client_ip={client_ip} user={username:?} conn_id={conn_id}");
+                    }
                     match res {
                         Ok(Ok(())) => return Ok(()),
                         Ok(Err(e)) => return Err(e),
@@ -355,6 +359,7 @@ pub async fn run_tunnel(
                         rdp_to_out.abort();
                         let _ = rdp_write.shutdown().await;
                         write_http_packet(&out_tx, 0x11, &[0, 0, 0, 0]).await?;
+                        eprintln!("[TUNNEL] CLOSE client_ip={client_ip} user={username:?} conn_id={conn_id}");
                         channel_closed = true;
                     }
                 }

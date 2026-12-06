@@ -1,22 +1,17 @@
-# syntax=docker/dockerfile:1
+FROM rust:1-slim-bookworm AS builder
 
-FROM golang:1.25-alpine AS builder
+WORKDIR /build
 
-WORKDIR /src
+COPY Cargo.toml ./
+COPY src ./src
 
-COPY go.mod go.sum ./
-RUN go mod download
+RUN cargo build --release
 
-COPY *.go ./
-RUN go vet ./...
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/rdgw .
+FROM gcr.io/distroless/cc-debian12:nonroot
 
-FROM gcr.io/distroless/static-debian12:nonroot
-
-WORKDIR /app
-COPY --from=builder /out/rdgw /app/rdgw
+COPY --from=builder /build/target/release/rdgw /usr/local/bin/rdgw
 
 EXPOSE 13389
-USER nonroot:nonroot
 
-ENTRYPOINT ["/app/rdgw"]
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/rdgw"]

@@ -57,10 +57,14 @@ impl AuthService {
     pub fn authenticate_header(
         &self,
         client_ip: IpAddr,
+        peer_ip: IpAddr,
         conn_id: &str,
         auth_header: Option<&str>,
     ) -> AuthOutcome {
         if let Err(retry_after) = self.ratelimit.check_ip_allowed(client_ip) {
+            eprintln!(
+                "[SECURITY] BLOCKED_IP client_ip={client_ip} peer_ip={peer_ip} conn_id={conn_id} retry_after={retry_after}s"
+            );
             return AuthOutcome::RateLimited(retry_after);
         }
 
@@ -69,89 +73,138 @@ impl AuthService {
         };
 
         let Some((scheme, token)) = header.split_once(char::is_whitespace) else {
-            return AuthOutcome::Unauthorized;
+            return self.fail_and_maybe_ban(
+                client_ip,
+                peer_ip,
+                conn_id,
+                None,
+                "malformed Authorization header",
+            );
         };
         let token = token.trim();
         if token.is_empty() {
-            return AuthOutcome::Unauthorized;
+            return self.fail_and_maybe_ban(
+                client_ip,
+                peer_ip,
+                conn_id,
+                None,
+                "empty Authorization token",
+            );
         }
 
         if scheme.eq_ignore_ascii_case("NTLM") {
-            return self.handle_ntlm(client_ip, conn_id, "NTLM", token);
+            return self.handle_ntlm(client_ip, peer_ip, conn_id, "NTLM", token);
         }
         if scheme.eq_ignore_ascii_case("Negotiate") {
-            return self.handle_ntlm(client_ip, conn_id, "Negotiate", token);
+            return self.handle_ntlm(client_ip, peer_ip, conn_id, "Negotiate", token);
         }
-        if scheme.eq_ignore_ascii_case("Basic") && self.allow_basic {
-            return self.handle_basic(client_ip, token);
+        if scheme.eq_ignore_ascii_case("Basic") {
+            if self.allow_basic {
+                return self.handle_basic(client_ip, peer_ip, conn_id, token);
+            }
+            return self.fail_and_maybe_ban(
+                client_ip,
+                peer_ip,
+                conn_id,
+                None,
+                "Basic authentication is disabled",
+            );
         }
 
-        AuthOutcome::Unauthorized
+        self.fail_and_maybe_ban(
+            client_ip,
+            peer_ip,
+            conn_id,
+            None,
+            "unsupported authentication scheme",
+        )
     }
 
-    fn handle_basic(&self, client_ip: IpAddr, token: &str) -> AuthOutcome {
+    fn handle_basic(
+        &self,
+        client_ip: IpAddr,
+        peer_ip: IpAddr,
+        conn_id: &str,
+        token: &str,
+    ) -> AuthOutcome {
         let Ok(raw) = BASE64.decode(token) else {
-            self.ratelimit.record_auth_failure(client_ip, None);
-            return AuthOutcome::Unauthorized;
+            return self.fail_and_maybe_ban(client_ip, peer_ip, conn_id, None, "invalid Basic base64");
         };
         let Ok(text) = std::str::from_utf8(&raw) else {
-            self.ratelimit.record_auth_failure(client_ip, None);
-            return AuthOutcome::Unauthorized;
+            return self.fail_and_maybe_ban(client_ip, peer_ip, conn_id, None, "invalid Basic UTF-8");
         };
         let Some((user, pass)) = text.split_once(':') else {
-            self.ratelimit.record_auth_failure(client_ip, None);
-            return AuthOutcome::Unauthorized;
+            return self.fail_and_maybe_ban(client_ip, peer_ip, conn_id, None, "malformed Basic credentials");
         };
         if let Err(retry_after) = self.ratelimit.check_user_allowed(user) {
+            eprintln!(
+                "[SECURITY] USER_LOCKED client_ip={client_ip} peer_ip={peer_ip} user={user:?} retry_after={retry_after}s"
+            );
             return AuthOutcome::RateLimited(retry_after);
         }
         if let Some(expected) = self.users.get(user) {
             if pass.as_bytes().ct_eq(expected.as_bytes()).into() {
                 self.ratelimit.record_auth_success(client_ip, user);
-                if self.debug {
-                    eprintln!("[DEBUG] Basic auth ok user={user:?} ip={client_ip}");
-                }
+                eprintln!(
+                    "[AUTH] OK method=Basic client_ip={client_ip} peer_ip={peer_ip} user={user:?} conn_id={conn_id}"
+                );
                 return AuthOutcome::Authenticated(user.to_string());
             }
         }
-        if let Some(lock_secs) = self.ratelimit.record_auth_failure(client_ip, Some(user)) {
-            if self.debug {
-                eprintln!("[DEBUG] Basic auth locked ip={client_ip} for {lock_secs}s");
-            }
-            return AuthOutcome::RateLimited(lock_secs);
-        }
-        AuthOutcome::Unauthorized
+        self.fail_and_maybe_ban(
+            client_ip,
+            peer_ip,
+            conn_id,
+            Some(user),
+            "invalid Basic credentials",
+        )
     }
 
-    fn handle_ntlm(&self, client_ip: IpAddr, conn_id: &str, scheme: &str, token: &str) -> AuthOutcome {
+    fn handle_ntlm(
+        &self,
+        client_ip: IpAddr,
+        peer_ip: IpAddr,
+        conn_id: &str,
+        scheme: &str,
+        token: &str,
+    ) -> AuthOutcome {
         let Ok(data) = BASE64.decode(token) else {
-            return AuthOutcome::Unauthorized;
+            return self.fail_and_maybe_ban(client_ip, peer_ip, conn_id, None, "invalid NTLM base64");
         };
         if data.is_empty() {
-            return AuthOutcome::Unauthorized;
+            return self.fail_and_maybe_ban(client_ip, peer_ip, conn_id, None, "empty NTLM token");
         }
-        // Reject SPNEGO ASN.1 wrapper so mstsc.exe uses raw NTLMSSP.
+        // Reject SPNEGO ASN.1 wrapper so mstsc.exe falls back to raw NTLMSSP.
         if data[0] == 0x60 {
             if self.debug {
-                eprintln!("[DEBUG] auth {scheme}: SPNEGO token received, requesting raw NTLM");
+                eprintln!(
+                    "[DEBUG] auth {scheme}: SPNEGO token received, requesting raw NTLM client_ip={client_ip} peer_ip={peer_ip} conn_id={conn_id}"
+                );
             }
             return AuthOutcome::Unauthorized;
         }
         if data.len() < 12 || &data[..8] != NTLM_SIGNATURE {
-            return AuthOutcome::Unauthorized;
+            return self.fail_and_maybe_ban(client_ip, peer_ip, conn_id, None, "invalid NTLMSSP header");
         }
 
         let msg_type = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
         match msg_type {
-            NTLM_MSG_NEGOTIATE => self.ntlm_type1(client_ip, conn_id, scheme, data),
-            NTLM_MSG_AUTHENTICATE => self.ntlm_type3(client_ip, conn_id, scheme, data),
-            _ => AuthOutcome::Unauthorized,
+            NTLM_MSG_NEGOTIATE => self.ntlm_type1(client_ip, peer_ip, conn_id, scheme, data),
+            NTLM_MSG_AUTHENTICATE => self.ntlm_type3(client_ip, peer_ip, conn_id, scheme, data),
+            _ => self.fail_and_maybe_ban(
+                client_ip,
+                peer_ip,
+                conn_id,
+                None,
+                "unsupported NTLM message type",
+            ),
         }
     }
 
     fn ntlm_type1(
         &self,
         client_ip: IpAddr,
+        peer_ip: IpAddr,
         conn_id: &str,
         scheme: &str,
         token_bytes: Vec<u8>,
@@ -164,7 +217,7 @@ impl AuthService {
         {
             Ok(res) => res,
             Err(e) => {
-                eprintln!("sspi acquire_credentials_handle error: {e}");
+                eprintln!("[ERROR] sspi acquire_credentials_handle error: {e}");
                 return AuthOutcome::Unauthorized;
             }
         };
@@ -186,10 +239,13 @@ impl AuthService {
         {
             Ok(r) => r,
             Err(e) => {
-                if self.debug {
-                    eprintln!("[DEBUG] NTLM Type 1 rejected ip={client_ip}: {e}");
-                }
-                return AuthOutcome::Unauthorized;
+                return self.fail_and_maybe_ban(
+                    client_ip,
+                    peer_ip,
+                    conn_id,
+                    None,
+                    &format!("NTLM Type 1 rejected: {e}"),
+                );
             }
         };
 
@@ -209,7 +265,9 @@ impl AuthService {
         );
 
         if self.debug {
-            eprintln!("[DEBUG] auth {scheme}: Type 1 -> Type 2 challenge ip={client_ip} connID={conn_id}");
+            eprintln!(
+                "[DEBUG] auth {scheme}: Type 1 -> Type 2 challenge client_ip={client_ip} peer_ip={peer_ip} conn_id={conn_id}"
+            );
         }
         AuthOutcome::Challenge(format!("{scheme} {challenge_b64}"))
     }
@@ -217,15 +275,19 @@ impl AuthService {
     fn ntlm_type3(
         &self,
         client_ip: IpAddr,
+        peer_ip: IpAddr,
         conn_id: &str,
         scheme: &str,
         token_bytes: Vec<u8>,
     ) -> AuthOutcome {
         let Some(mut pending) = self.take_pending(client_ip, conn_id) else {
-            if self.debug {
-                eprintln!("[DEBUG] auth {scheme}: Type 3 without active challenge ip={client_ip} connID={conn_id}");
-            }
-            return AuthOutcome::Unauthorized;
+            return self.fail_and_maybe_ban(
+                client_ip,
+                peer_ip,
+                conn_id,
+                None,
+                "NTLM Type 3 without active challenge (expired, replayed, or IP mismatch)",
+            );
         };
 
         let mut input = [SecurityBuffer::new(token_bytes, BufferType::Token)];
@@ -247,11 +309,13 @@ impl AuthService {
         {
             Ok(r) => r,
             Err(e) => {
-                if self.debug {
-                    eprintln!("[DEBUG] NTLM Type 3 parse failed ip={client_ip}: {e}");
-                }
-                self.ratelimit.record_auth_failure(client_ip, None);
-                return AuthOutcome::Unauthorized;
+                return self.fail_and_maybe_ban(
+                    client_ip,
+                    peer_ip,
+                    conn_id,
+                    None,
+                    &format!("NTLM Type 3 parse failed: {e}"),
+                );
             }
         };
 
@@ -259,44 +323,68 @@ impl AuthService {
             result.status,
             SecurityStatus::CompleteNeeded | SecurityStatus::CompleteAndContinue
         ) {
-            self.ratelimit.record_auth_failure(client_ip, None);
-            return AuthOutcome::Unauthorized;
+            return self.fail_and_maybe_ban(
+                client_ip,
+                peer_ip,
+                conn_id,
+                None,
+                "NTLM Type 3 incomplete state",
+            );
         }
 
         let names = match pending.ntlm.query_context_names() {
             Ok(n) => n,
             Err(e) => {
-                if self.debug {
-                    eprintln!("[DEBUG] NTLM missing identity ip={client_ip}: {e}");
-                }
-                self.ratelimit.record_auth_failure(client_ip, None);
-                return AuthOutcome::Unauthorized;
+                return self.fail_and_maybe_ban(
+                    client_ip,
+                    peer_ip,
+                    conn_id,
+                    None,
+                    &format!("NTLM missing identity: {e}"),
+                );
             }
         };
 
-        let lookup_key = match names.username.parts() {
-            UsernameParts::DownLevelLogonName(parts) => parts.account_name().to_string(),
+        let (lookup_key, wire_domain) = match names.username.parts() {
+            UsernameParts::DownLevelLogonName(parts) => (
+                parts.account_name().to_string(),
+                parts.netbios_domain().unwrap_or("").to_string(),
+            ),
             UsernameParts::UserPrincipalName(parts) => {
-                if self.users.contains_key(parts.upn()) {
+                let key = if self.users.contains_key(parts.upn()) {
                     parts.upn().to_string()
                 } else {
                     parts.account_name().to_string()
-                }
+                };
+                (key, parts.suffix().to_string())
             }
         };
 
+        if lookup_key.is_empty() {
+            return self.fail_and_maybe_ban(
+                client_ip,
+                peer_ip,
+                conn_id,
+                None,
+                "NTLM Type 3 empty username",
+            );
+        }
+
         if let Err(retry_after) = self.ratelimit.check_user_allowed(&lookup_key) {
+            eprintln!(
+                "[SECURITY] USER_LOCKED client_ip={client_ip} peer_ip={peer_ip} user={lookup_key:?} domain={wire_domain:?} retry_after={retry_after}s"
+            );
             return AuthOutcome::RateLimited(retry_after);
         }
 
         let Some(expected_password) = self.users.get(&lookup_key) else {
-            if self.debug {
-                eprintln!("[DEBUG] NTLM unknown user={lookup_key:?} ip={client_ip}");
-            }
-            if let Some(lock_secs) = self.ratelimit.record_auth_failure(client_ip, Some(&lookup_key)) {
-                return AuthOutcome::RateLimited(lock_secs);
-            }
-            return AuthOutcome::Unauthorized;
+            return self.fail_and_maybe_ban(
+                client_ip,
+                peer_ip,
+                conn_id,
+                Some(&lookup_key),
+                "unknown user",
+            );
         };
 
         let auth_id = AuthIdentity {
@@ -305,39 +393,62 @@ impl AuthService {
         };
 
         if let Err(e) = pending.ntlm.custom_set_auth_identity(auth_id) {
-            if self.debug {
-                eprintln!("[DEBUG] NTLM set_auth_identity failed user={lookup_key:?}: {e}");
-            }
-            return AuthOutcome::Unauthorized;
+            return self.fail_and_maybe_ban(
+                client_ip,
+                peer_ip,
+                conn_id,
+                Some(&lookup_key),
+                &format!("NTLM set_auth_identity failed: {e}"),
+            );
         }
 
         match pending.ntlm.complete_auth_token(&mut []) {
             Ok(SecurityStatus::Ok) => {
                 self.ratelimit.record_auth_success(client_ip, &lookup_key);
-                if self.debug {
-                    eprintln!("[DEBUG] auth {scheme}: authenticated user={lookup_key:?} ip={client_ip}");
-                }
+                eprintln!(
+                    "[AUTH] OK method={scheme} client_ip={client_ip} peer_ip={peer_ip} user={lookup_key:?} domain={wire_domain:?} conn_id={conn_id}"
+                );
                 AuthOutcome::Authenticated(lookup_key)
             }
-            Ok(other) => {
-                if self.debug {
-                    eprintln!("[DEBUG] NTLM unexpected completion status {other:?} user={lookup_key:?}");
-                }
-                if let Some(lock_secs) = self.ratelimit.record_auth_failure(client_ip, Some(&lookup_key)) {
-                    return AuthOutcome::RateLimited(lock_secs);
-                }
-                AuthOutcome::Unauthorized
-            }
-            Err(e) => {
-                if self.debug {
-                    eprintln!("[DEBUG] NTLM verification failed user={lookup_key:?} ip={client_ip}: {e}");
-                }
-                if let Some(lock_secs) = self.ratelimit.record_auth_failure(client_ip, Some(&lookup_key)) {
-                    return AuthOutcome::RateLimited(lock_secs);
-                }
-                AuthOutcome::Unauthorized
-            }
+            Ok(other) => self.fail_and_maybe_ban(
+                client_ip,
+                peer_ip,
+                conn_id,
+                Some(&lookup_key),
+                &format!("unexpected NTLM completion status {other:?}"),
+            ),
+            Err(e) => self.fail_and_maybe_ban(
+                client_ip,
+                peer_ip,
+                conn_id,
+                Some(&lookup_key),
+                &format!("invalid password or MIC ({e})"),
+            ),
         }
+    }
+
+    fn fail_and_maybe_ban(
+        &self,
+        client_ip: IpAddr,
+        peer_ip: IpAddr,
+        conn_id: &str,
+        user: Option<&str>,
+        reason: &str,
+    ) -> AuthOutcome {
+        let rec = self.ratelimit.record_auth_failure(client_ip, user);
+        let user_label = user.unwrap_or("-");
+        eprintln!(
+            "[AUTH] FAIL client_ip={client_ip} peer_ip={peer_ip} user={user_label:?} conn_id={conn_id} reason={reason:?} failures={}/{}",
+            rec.ip_failures, rec.max_failures
+        );
+        if let Some(lock_secs) = rec.locked_for_secs {
+            eprintln!(
+                "[SECURITY] IP_BANNED client_ip={client_ip} peer_ip={peer_ip} user={user_label:?} lockout={lock_secs}s failures={}/{}",
+                rec.ip_failures, rec.max_failures
+            );
+            return AuthOutcome::RateLimited(lock_secs);
+        }
+        AuthOutcome::Unauthorized
     }
 
     fn store_pending(&self, client_ip: IpAddr, conn_id: String, entry: PendingChallenge) {
@@ -366,7 +477,7 @@ mod tests {
 
     fn test_auth_service() -> AuthService {
         let mut users = HashMap::new();
-        users.insert("alice".to_string(), Zeroizing::new("Pa$$w0rd!".to_string()));
+        users.insert("alice".to_string(), Zeroizing::new("Str0ng#Pass1".to_string()));
         let config = Config {
             listen_addr: "127.0.0.1:13389".parse().unwrap(),
             users,
@@ -385,7 +496,13 @@ mod tests {
         AuthService::new(&config, rl)
     }
 
-    fn run_client_ntlm(auth: &AuthService, ip: IpAddr, conn_id: &str, user: &str, pass: &str) -> AuthOutcome {
+    fn run_client_ntlm(
+        auth: &AuthService,
+        ip: IpAddr,
+        conn_id: &str,
+        user: &str,
+        pass: &str,
+    ) -> AuthOutcome {
         let mut client = Ntlm::new();
         let identity = AuthIdentity {
             username: Username::parse(user).unwrap(),
@@ -412,7 +529,7 @@ mod tests {
             .unwrap();
 
         let hdr1 = format!("NTLM {}", BASE64.encode(&out1[0].buffer));
-        let AuthOutcome::Challenge(cha_hdr) = auth.authenticate_header(ip, conn_id, Some(&hdr1)) else {
+        let AuthOutcome::Challenge(cha_hdr) = auth.authenticate_header(ip, ip, conn_id, Some(&hdr1)) else {
             panic!("expected NTLM Type 2 challenge");
         };
 
@@ -433,31 +550,42 @@ mod tests {
             .unwrap();
 
         let hdr3 = format!("NTLM {}", BASE64.encode(&out2[0].buffer));
-        auth.authenticate_header(ip, conn_id, Some(&hdr3))
+        auth.authenticate_header(ip, ip, conn_id, Some(&hdr3))
     }
 
     #[test]
-    fn ntlm_sspi_authenticates_with_or_without_domain_and_blocks_replay_and_bruteforce() {
+    fn rejects_all_wrong_passwords_and_bans_ip_on_third_failure() {
         let auth = test_auth_service();
         let ip: IpAddr = "198.51.100.42".parse().unwrap();
         let cid = "{11111111-2222-3333-4444-555555555555}";
 
+        // Valid passwords succeed (with or without domain prefix)
         assert!(matches!(
-            run_client_ntlm(&auth, ip, cid, "CORP\\alice", "Pa$$w0rd!"),
+            run_client_ntlm(&auth, ip, cid, "alice", "Str0ng#Pass1"),
+            AuthOutcome::Authenticated(ref u) if u == "alice"
+        ));
+        assert!(matches!(
+            run_client_ntlm(&auth, ip, cid, "CORP\\alice", "Str0ng#Pass1"),
             AuthOutcome::Authenticated(ref u) if u == "alice"
         ));
 
-        // 3 consecutive wrong passwords trigger lockout
+        // Wrong passwords are strictly rejected and trigger IP ban at 3 failures
         assert!(matches!(
             run_client_ntlm(&auth, ip, cid, "alice", "wrong1"),
             AuthOutcome::Unauthorized
         ));
         assert!(matches!(
-            run_client_ntlm(&auth, ip, cid, "alice", "wrong2"),
+            run_client_ntlm(&auth, ip, cid, "alice", ""),
             AuthOutcome::Unauthorized
         ));
         assert!(matches!(
-            run_client_ntlm(&auth, ip, cid, "alice", "wrong3"),
+            run_client_ntlm(&auth, ip, cid, "alice", "Str0ng#Pass2"),
+            AuthOutcome::RateLimited(300)
+        ));
+
+        // Even the real password is now blocked while IP is banned
+        assert!(matches!(
+            auth.authenticate_header(ip, ip, cid, None),
             AuthOutcome::RateLimited(_)
         ));
     }

@@ -47,7 +47,7 @@ impl Config {
 
         let max_global_sessions = parse_usize_env("RDGW_MAX_GLOBAL_SESSIONS", 64, 1, 4096)?;
         let max_user_sessions = parse_usize_env("RDGW_MAX_USER_SESSIONS", 2, 1, 128)?;
-        let auth_max_failures = parse_u32_env("RDGW_AUTH_MAX_FAILURES", 5, 1, 100)?;
+        let auth_max_failures = parse_u32_env("RDGW_AUTH_MAX_FAILURES", 3, 1, 100)?;
         let auth_window_secs = parse_u64_env("RDGW_AUTH_WINDOW_SECS", 60, 5, 3600)?;
         let auth_lockout_secs = parse_u64_env("RDGW_AUTH_LOCKOUT_SECS", 300, 10, 86400)?;
         let allow_basic = parse_bool_env("RDGW_ALLOW_BASIC", false);
@@ -106,7 +106,7 @@ pub fn parse_credentials(raw: &str) -> Result<HashMap<String, Zeroizing<String>>
     Ok(users)
 }
 
-fn parse_ipnets(raw: &str) -> Result<Vec<IpNet>, String> {
+pub fn parse_ipnets(raw: &str) -> Result<Vec<IpNet>, String> {
     let mut nets = Vec::new();
     for part in raw.split(',') {
         let entry = part.trim();
@@ -196,8 +196,8 @@ mod tests {
         assert!(parse_credentials("alice:").is_err());
         assert!(parse_credentials(":secret").is_err());
         assert!(parse_credentials("alice").is_err());
-        let ok = parse_credentials("alice:Pa$$w0rd!,bob:Another#Pass1").unwrap();
+        let ok = parse_credentials("alice:Str0ng#Pass1,bob:Another#Pass2").unwrap();
         assert_eq!(ok.len(), 2);
-        assert_eq!(ok.get("alice").unwrap().as_str(), "Pa$$w0rd!");
+        assert_eq!(ok.get("alice").unwrap().as_str(), "Str0ng#Pass1");
     }
 }

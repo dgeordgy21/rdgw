@@ -20,7 +20,7 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::header::{CONNECTION, CONTENT_LENGTH, DATE, HOST, ORIGIN, RETRY_AFTER, SERVER, UPGRADE, WWW_AUTHENTICATE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
+use hyper::{HeaderMap, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -39,8 +39,16 @@ const PREAMBLE_BYTES: &[u8] = &[0xab, 0xcd, 0xab, 0xcd, 0xab, 0xcd, 0xab, 0xcd, 
 
 struct AppState {
     config: Config,
+    ratelimit: Arc<AuthRateLimiter>,
     auth: AuthService,
     sessions: Arc<SessionManager>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClientAddr {
+    client_ip: IpAddr,
+    peer_ip: IpAddr,
+    missing_proxy_header: bool,
 }
 
 struct ChannelBody {
@@ -82,9 +90,13 @@ async fn main() {
     let auth = AuthService::new(&config, Arc::clone(&ratelimit));
     let sessions = SessionManager::new(config.max_global_sessions, config.max_user_sessions);
 
+    let mut usernames: Vec<&str> = config.users.keys().map(String::as_str).collect();
+    usernames.sort_unstable();
+
     let listen_addr = config.listen_addr;
     let state = Arc::new(AppState {
         config,
+        ratelimit,
         auth,
         sessions,
     });
@@ -98,9 +110,11 @@ async fn main() {
     };
 
     eprintln!(
-        "rdgw-rs-poc listening on {listen_addr} (max_global={}, max_per_user={}, basic_enabled={}, debug={})",
+        "rdgw listening on {listen_addr} users={usernames:?} max_global={} max_per_user={} max_auth_failures={} lockout={}s basic_enabled={} debug={}",
         state.config.max_global_sessions,
         state.config.max_user_sessions,
+        state.config.auth_max_failures,
+        state.config.auth_lockout.as_secs(),
         state.config.allow_basic,
         state.config.debug
     );
@@ -165,26 +179,61 @@ async fn shutdown_signal() {
     }
 }
 
-fn resolve_client_ip(req: &Request<Incoming>, peer_addr: SocketAddr, config: &Config) -> IpAddr {
-    let peer_ip = peer_addr.ip();
+fn resolve_client_addr(headers: &HeaderMap, peer_ip: IpAddr, config: &Config) -> ClientAddr {
     if !config.is_trusted_proxy(peer_ip) {
-        return peer_ip;
+        return ClientAddr {
+            client_ip: peer_ip,
+            peer_ip,
+            missing_proxy_header: false,
+        };
     }
-    if let Some(xff) = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+
+    let xff_raw = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
+    let xri_raw = headers.get("x-real-ip").and_then(|v| v.to_str().ok());
+
+    if let Some(xff) = xff_raw {
         for part in xff.rsplit(',') {
             if let Ok(ip) = part.trim().parse::<IpAddr>() {
                 if !config.is_trusted_proxy(ip) {
-                    return ip;
+                    return ClientAddr {
+                        client_ip: ip,
+                        peer_ip,
+                        missing_proxy_header: false,
+                    };
                 }
             }
         }
     }
-    if let Some(xri) = req.headers().get("x-real-ip").and_then(|v| v.to_str().ok()) {
+
+    // Handles LAN/internal clients (e.g., 192.168.1.x) behind a trusted local proxy:
+    // nginx overwrites X-Real-IP with $remote_addr directly.
+    if let Some(xri) = xri_raw {
         if let Ok(ip) = xri.trim().parse::<IpAddr>() {
-            return ip;
+            return ClientAddr {
+                client_ip: ip,
+                peer_ip,
+                missing_proxy_header: false,
+            };
         }
     }
-    peer_ip
+
+    if let Some(xff) = xff_raw {
+        for part in xff.rsplit(',') {
+            if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                return ClientAddr {
+                    client_ip: ip,
+                    peer_ip,
+                    missing_proxy_header: false,
+                };
+            }
+        }
+    }
+
+    ClientAddr {
+        client_ip: peer_ip,
+        peer_ip,
+        missing_proxy_header: true,
+    }
 }
 
 async fn handle_http(
@@ -192,15 +241,25 @@ async fn handle_http(
     peer_addr: SocketAddr,
     state: Arc<AppState>,
 ) -> Response<BoxBody<Bytes, Infallible>> {
+    let addr = resolve_client_addr(req.headers(), peer_addr.ip(), &state.config);
     let method = req.method().as_str().to_string();
-    if !matches!(
-        method.as_str(),
-        "RDG_IN_DATA" | "RPC_IN_DATA" | "RDG_OUT_DATA" | "RPC_OUT_DATA"
-    ) {
-        return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+
+    if addr.missing_proxy_header {
+        eprintln!(
+            "[WARN] trusted proxy peer_ip={} did not forward X-Forwarded-For or X-Real-IP; using peer_ip as client_ip",
+            addr.peer_ip
+        );
     }
 
-    let client_ip = resolve_client_ip(&req, peer_addr, &state.config);
+    // Always block already-banned IPs before processing any method or path
+    if let Err(retry_after) = state.ratelimit.check_ip_allowed(addr.client_ip) {
+        eprintln!(
+            "[SECURITY] BLOCKED_BANNED_IP client_ip={} peer_ip={} method={method} retry_after={retry_after}s",
+            addr.client_ip, addr.peer_ip
+        );
+        return rate_limited_response(retry_after);
+    }
+
     let conn_id = req
         .headers()
         .get("rdg-connection-id")
@@ -211,11 +270,20 @@ async fn handle_http(
 
     if state.config.debug {
         eprintln!(
-            "[DEBUG] http {method} {} ip={client_ip} connID={conn_id:?} upgrade={:?} hasAuth={}",
+            "[DEBUG] http {method} {} client_ip={} peer_ip={} conn_id={conn_id:?} upgrade={:?} has_auth={}",
             req.uri().path(),
+            addr.client_ip,
+            addr.peer_ip,
             req.headers().get(UPGRADE).and_then(|v| v.to_str().ok()).unwrap_or(""),
             req.headers().contains_key(hyper::header::AUTHORIZATION)
         );
+    }
+
+    if !matches!(
+        method.as_str(),
+        "RDG_IN_DATA" | "RPC_IN_DATA" | "RDG_OUT_DATA" | "RPC_OUT_DATA"
+    ) {
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
 
     if !is_valid_conn_id(&conn_id) {
@@ -231,7 +299,10 @@ async fn handle_http(
     if matches!(method.as_str(), "RDG_IN_DATA" | "RPC_IN_DATA") {
         let mut authed_user: Option<String> = None;
         if let Some(hdr) = auth_header.as_deref() {
-            match state.auth.authenticate_header(client_ip, &conn_id, Some(hdr)) {
+            match state
+                .auth
+                .authenticate_header(addr.client_ip, addr.peer_ip, &conn_id, Some(hdr))
+            {
                 AuthOutcome::Authenticated(user) => authed_user = Some(user),
                 AuthOutcome::Challenge(cha) => return unauth_response(Some(&cha), state.config.allow_basic),
                 AuthOutcome::Unauthorized => return unauth_response(None, state.config.allow_basic),
@@ -241,20 +312,24 @@ async fn handle_http(
 
         let claimed = match state
             .sessions
-            .claim_in(&conn_id, authed_user.as_deref(), client_ip, Duration::from_secs(2))
+            .claim_in(&conn_id, authed_user.as_deref(), addr.client_ip, Duration::from_secs(2))
             .await
         {
             Ok(c) => c,
             Err(SessionError::NotFound) => {
                 if state.config.debug {
-                    eprintln!("[DEBUG] {method} ClaimIn not found connID={conn_id}");
+                    eprintln!(
+                        "[DEBUG] {method} ClaimIn not found client_ip={} conn_id={conn_id}",
+                        addr.client_ip
+                    );
                 }
                 return unauth_response(None, state.config.allow_basic);
             }
             Err(e) => {
-                if state.config.debug {
-                    eprintln!("[DEBUG] {method} ClaimIn rejected connID={conn_id}: {e:?}");
-                }
+                eprintln!(
+                    "[SECURITY] {method} ClaimIn rejected client_ip={} peer_ip={} conn_id={conn_id} err={e:?}",
+                    addr.client_ip, addr.peer_ip
+                );
                 return text_response(StatusCode::FORBIDDEN, "invalid or unauthorized connection id");
             }
         };
@@ -266,11 +341,22 @@ async fn handle_http(
         let out_tx = claimed.out_tx;
         let sessions = Arc::clone(&state.sessions);
         let session_id = conn_id.clone();
+        let client_ip = addr.client_ip;
 
         tokio::spawn(async move {
-            if let Err(e) = run_tunnel(InboundSource::Http(body), out_tx, allowlist, owner.clone(), debug).await {
+            if let Err(e) = run_tunnel(
+                InboundSource::Http(body),
+                out_tx,
+                allowlist,
+                owner.clone(),
+                client_ip,
+                session_id.clone(),
+                debug,
+            )
+            .await
+            {
                 if debug {
-                    eprintln!("[DEBUG] IN session ended user={owner:?}: {e}");
+                    eprintln!("[DEBUG] IN session ended client_ip={client_ip} user={owner:?}: {e}");
                 }
             }
             sessions.remove(&session_id);
@@ -286,10 +372,12 @@ async fn handle_http(
     }
 
     // RDG_OUT_DATA / RPC_OUT_DATA requires authentication
-    let username = match state
-        .auth
-        .authenticate_header(client_ip, &conn_id, auth_header.as_deref())
-    {
+    let username = match state.auth.authenticate_header(
+        addr.client_ip,
+        addr.peer_ip,
+        &conn_id,
+        auth_header.as_deref(),
+    ) {
         AuthOutcome::Authenticated(user) => user,
         AuthOutcome::Challenge(cha) => return unauth_response(Some(&cha), state.config.allow_basic),
         AuthOutcome::Unauthorized => return unauth_response(None, state.config.allow_basic),
@@ -319,10 +407,14 @@ async fn handle_http(
         let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(128);
         let guard = match state
             .sessions
-            .register(&conn_id, &username, client_ip, out_tx.clone(), true)
+            .register(&conn_id, &username, addr.client_ip, out_tx.clone(), true)
         {
             Ok(g) => g,
             Err(SessionError::GlobalQuotaExceeded | SessionError::UserQuotaExceeded) => {
+                eprintln!(
+                    "[SECURITY] session quota exceeded client_ip={} user={username:?}",
+                    addr.client_ip
+                );
                 return rate_limited_response(10);
             }
             Err(_) => {
@@ -335,6 +427,8 @@ async fn handle_http(
         let allowlist = state.config.allowlist.clone();
         let debug = state.config.debug;
         let owner = username.clone();
+        let client_ip = addr.client_ip;
+        let session_id = conn_id.clone();
 
         tokio::spawn(async move {
             let _guard = guard;
@@ -363,9 +457,19 @@ async fn handle_http(
                 }
             });
 
-            if let Err(e) = run_tunnel(InboundSource::WebSocket(ws_rx), out_tx, allowlist, owner.clone(), debug).await {
+            if let Err(e) = run_tunnel(
+                InboundSource::WebSocket(ws_rx),
+                out_tx,
+                allowlist,
+                owner.clone(),
+                client_ip,
+                session_id,
+                debug,
+            )
+            .await
+            {
                 if debug {
-                    eprintln!("[DEBUG] WebSocket session ended user={owner:?}: {e}");
+                    eprintln!("[DEBUG] WebSocket session ended client_ip={client_ip} user={owner:?}: {e}");
                 }
             }
             writer_task.abort();
@@ -384,13 +488,14 @@ async fn handle_http(
     let (out_tx, out_rx) = mpsc::channel::<Bytes>(128);
     let guard = match state
         .sessions
-        .register(&conn_id, &username, client_ip, out_tx.clone(), false)
+        .register(&conn_id, &username, addr.client_ip, out_tx.clone(), false)
     {
         Ok(g) => g,
         Err(SessionError::GlobalQuotaExceeded | SessionError::UserQuotaExceeded) => {
-            if state.config.debug {
-                eprintln!("[DEBUG] session quota exceeded user={username:?} ip={client_ip}");
-            }
+            eprintln!(
+                "[SECURITY] session quota exceeded client_ip={} user={username:?}",
+                addr.client_ip
+            );
             return rate_limited_response(10);
         }
         Err(_) => {
@@ -402,9 +507,10 @@ async fn handle_http(
         return text_response(StatusCode::INTERNAL_SERVER_ERROR, "stream init failed");
     }
 
-    if state.config.debug {
-        eprintln!("[DEBUG] {method} HTTP stream started user={username:?} connID={conn_id}");
-    }
+    eprintln!(
+        "[SESSION] START client_ip={} peer_ip={} user={username:?} conn_id={conn_id}",
+        addr.client_ip, addr.peer_ip
+    );
 
     let stream_body = ChannelBody {
         rx: out_rx,
@@ -491,10 +597,8 @@ fn http_date_now() -> String {
     let hour = rem / 3_600;
     let minute = (rem % 3_600) / 60;
     let second = rem % 60;
-    // 1970-01-01 was Thursday (index 4)
     let wday = DAYS[(days + 4).rem_euclid(7) as usize];
 
-    // Howard Hinnant's civil-from-days algorithm
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -508,4 +612,57 @@ fn http_date_now() -> String {
     let month = MONTHS[(m - 1) as usize];
 
     format!("{wday}, {d:02} {month} {year:04} {hour:02}:{minute:02}:{second:02} GMT")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::parse_ipnets;
+    use crate::policy::TargetAllowlist;
+    use hyper::header::HeaderValue;
+
+    fn test_config(proxies: &str) -> Config {
+        Config {
+            listen_addr: "127.0.0.1:13389".parse().unwrap(),
+            users: Default::default(),
+            allowlist: TargetAllowlist::parse("192.168.1.50").unwrap(),
+            trusted_proxies: parse_ipnets(proxies).unwrap(),
+            max_global_sessions: 64,
+            max_user_sessions: 2,
+            auth_max_failures: 3,
+            auth_window: Duration::from_secs(60),
+            auth_lockout: Duration::from_secs(300),
+            allow_basic: false,
+            allow_origins: Vec::new(),
+            debug: false,
+        }
+    }
+
+    #[test]
+    fn resolves_client_ip_from_trusted_proxy_and_ignores_spoofing_from_untrusted_peer() {
+        let cfg = test_config("127.0.0.1/32,172.16.0.0/12,192.168.0.0/16");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4, 203.0.113.77"));
+
+        // Untrusted peer cannot spoof X-Forwarded-For
+        let untrusted = resolve_client_addr(&headers, "198.51.100.9".parse().unwrap(), &cfg);
+        assert_eq!(untrusted.client_ip, "198.51.100.9".parse::<IpAddr>().unwrap());
+
+        // Trusted Docker proxy resolves rightmost untrusted IP
+        let trusted_pub = resolve_client_addr(&headers, "172.18.0.2".parse().unwrap(), &cfg);
+        assert_eq!(trusted_pub.client_ip, "203.0.113.77".parse::<IpAddr>().unwrap());
+        assert!(!trusted_pub.missing_proxy_header);
+
+        // LAN client behind trusted proxy resolves via X-Real-IP even when 192.168.0.0/16 is trusted
+        let mut lan_headers = HeaderMap::new();
+        lan_headers.insert("x-forwarded-for", HeaderValue::from_static("192.168.1.25"));
+        lan_headers.insert("x-real-ip", HeaderValue::from_static("192.168.1.25"));
+        let trusted_lan = resolve_client_addr(&lan_headers, "172.18.0.2".parse().unwrap(), &cfg);
+        assert_eq!(trusted_lan.client_ip, "192.168.1.25".parse::<IpAddr>().unwrap());
+
+        // Trusted proxy without forwarded headers flags missing_proxy_header
+        let missing = resolve_client_addr(&HeaderMap::new(), "172.18.0.2".parse().unwrap(), &cfg);
+        assert_eq!(missing.client_ip, "172.18.0.2".parse::<IpAddr>().unwrap());
+        assert!(missing.missing_proxy_header);
+    }
 }

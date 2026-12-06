@@ -1,10 +1,14 @@
 [package]
-name = "rdgw-rs-poc"
-version = "0.1.0"
+name = "rdgw"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.93"
-description = "Hardened Rust Proof of Concept for MS-TSGU Remote Desktop Gateway using pure-Rust NTLM (sspi)"
+description = "Hardened MS-TSGU Remote Desktop Gateway in Rust using pure-Rust NTLMv2 (sspi)"
 license = "MIT"
+
+[[bin]]
+name = "rdgw"
+path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"

@@ -3,6 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    container_name: rdgw
     restart: unless-stopped
     env_file:
       - .env
@@ -15,3 +16,6 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 256m
+    cpus: "1.0"
