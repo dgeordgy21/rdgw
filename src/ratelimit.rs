@@ -158,7 +158,25 @@ impl AuthRateLimiter {
         }
     }
 
-    pub fn check_ip_allowed(&self, ip: IpAddr) -> Result<(), u64> {
+    /// Verifies whether an IP is currently banned without mutating rate-limit counters.
+    pub fn check_ip_banned(&self, ip: IpAddr) -> Result<(), u64> {
+        let now = Instant::now();
+        let mut guard = self.inner.lock().expect("ratelimit mutex poisoned");
+        if let Some(entry) = guard.ips.get_mut(&ip) {
+            if let Some(until) = entry.locked_until {
+                if now < until {
+                    return Err(until.saturating_duration_since(now).as_secs().max(1));
+                }
+                entry.locked_until = None;
+                entry.failures = 0;
+                entry.failure_window_start = now;
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforces both IP ban status and per-window request rate limit (increments once).
+    pub fn check_request_rate(&self, ip: IpAddr) -> Result<(), u64> {
         let now = Instant::now();
         let mut guard = self.inner.lock().expect("ratelimit mutex poisoned");
         if !guard.ips.contains_key(&ip) {
@@ -299,14 +317,31 @@ mod tests {
         let rl = AuthRateLimiter::new(3, Duration::from_secs(60), Duration::from_secs(120));
         let ip: IpAddr = "203.0.113.10".parse().unwrap();
 
-        assert!(rl.check_ip_allowed(ip).is_ok());
+        assert!(rl.check_ip_banned(ip).is_ok());
+        assert!(rl.check_request_rate(ip).is_ok());
         assert!(rl.record_auth_failure(ip, Some("alice")).locked_for_secs.is_none());
         assert!(rl.record_auth_failure(ip, Some("alice")).locked_for_secs.is_none());
         assert_eq!(rl.record_auth_failure(ip, Some("alice")).locked_for_secs, Some(120));
-        assert!(rl.check_ip_allowed(ip).is_err());
+        assert!(rl.check_ip_banned(ip).is_err());
+        assert!(rl.check_request_rate(ip).is_err());
 
         rl.record_auth_success(ip, "alice");
-        assert!(rl.check_ip_allowed(ip).is_ok());
+        assert!(rl.check_ip_banned(ip).is_ok());
+        assert!(rl.check_request_rate(ip).is_ok());
+    }
+
+    #[test]
+    fn check_ip_banned_does_not_consume_request_rate_quota() {
+        let rl = AuthRateLimiter::new(3, Duration::from_secs(60), Duration::from_secs(120));
+        let ip: IpAddr = "203.0.113.20".parse().unwrap();
+
+        for _ in 0..200 {
+            assert!(rl.check_ip_banned(ip).is_ok());
+        }
+        for _ in 0..MAX_CHALLENGE_REQUESTS_PER_WINDOW {
+            assert!(rl.check_request_rate(ip).is_ok());
+        }
+        assert!(rl.check_request_rate(ip).is_err());
     }
 
     #[test]
@@ -317,15 +352,15 @@ mod tests {
         for _ in 0..3 {
             rl.record_auth_failure(attacker, Some("alice"));
         }
-        assert!(rl.check_ip_allowed(attacker).is_err());
+        assert!(rl.check_ip_banned(attacker).is_err());
 
         // Flood with more distinct IPs than max_entries (4)
         for octet in 10..20u8 {
             let flood_ip: IpAddr = format!("203.0.113.{octet}").parse().unwrap();
-            assert!(rl.check_ip_allowed(flood_ip).is_ok());
+            assert!(rl.check_request_rate(flood_ip).is_ok());
         }
 
         // Banned attacker IP must remain banned
-        assert!(rl.check_ip_allowed(attacker).is_err());
+        assert!(rl.check_ip_banned(attacker).is_err());
     }
 }

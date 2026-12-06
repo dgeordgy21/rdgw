@@ -8,9 +8,9 @@ mod tunnel;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -23,7 +23,7 @@ use hyper::service::service_fn;
 use hyper::{HeaderMap, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -106,8 +106,12 @@ async fn main() {
         }
     };
 
+    let max_tcp_connections = state.config.max_tcp_connections;
+    let tcp_semaphore = Arc::new(Semaphore::new(max_tcp_connections));
+    let last_tcp_limit_log = Mutex::new(None);
+
     eprintln!(
-        "rdgw listening on {listen_addr} users_count={} max_global={} max_per_user={} max_auth_failures={} lockout={}s basic_enabled={} debug={}",
+        "rdgw listening on {listen_addr} users_count={} max_tcp={max_tcp_connections} max_global={} max_per_user={} max_auth_failures={} lockout={}s basic_enabled={} debug={}",
         state.config.users.len(),
         state.config.max_global_sessions,
         state.config.max_user_sessions,
@@ -134,9 +138,15 @@ async fn main() {
                         continue;
                     }
                 };
+                let Ok(permit) = tcp_semaphore.clone().try_acquire_owned() else {
+                    drop(stream);
+                    log_tcp_limit_throttled(&last_tcp_limit_log, peer_addr.ip(), max_tcp_connections);
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let io = TokioIo::new(stream);
                     let service = service_fn(move |req| {
                         let state = Arc::clone(&state);
@@ -158,6 +168,15 @@ async fn main() {
                 });
             }
         }
+    }
+}
+
+fn log_tcp_limit_throttled(last_log: &Mutex<Option<Instant>>, peer_ip: IpAddr, limit: usize) {
+    let now = Instant::now();
+    let mut guard = last_log.lock().expect("tcp limit log mutex poisoned");
+    if guard.is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(5)) {
+        *guard = Some(now);
+        eprintln!("[SECURITY] MAX_TCP_CONNECTIONS_REACHED peer_ip={peer_ip} limit={limit}");
     }
 }
 
@@ -264,8 +283,8 @@ async fn handle_http(
         );
     }
 
-    // Always block already-banned IPs before processing any method or path
-    if let Err(retry_after) = state.ratelimit.check_ip_allowed(addr.client_ip) {
+    // Check ban status only (no request-rate increment) before parsing/auth
+    if let Err(retry_after) = state.ratelimit.check_ip_banned(addr.client_ip) {
         eprintln!(
             "[SECURITY] BLOCKED_BANNED_IP client_ip={} peer_ip={} method={method} retry_after={retry_after}s",
             addr.client_ip, addr.peer_ip
@@ -300,10 +319,16 @@ async fn handle_http(
         method.as_str(),
         "RDG_IN_DATA" | "RPC_IN_DATA" | "RDG_OUT_DATA" | "RPC_OUT_DATA"
     ) {
+        if let Err(retry_after) = state.ratelimit.check_request_rate(addr.client_ip) {
+            return rate_limited_response(retry_after);
+        }
         return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
 
     if !is_valid_conn_id(&conn_id) {
+        if let Err(retry_after) = state.ratelimit.check_request_rate(addr.client_ip) {
+            return rate_limited_response(retry_after);
+        }
         return text_response(StatusCode::BAD_REQUEST, "invalid or missing Rdg-Connection-Id");
     }
 
@@ -594,6 +619,7 @@ fn text_response(status: StatusCode, msg: &'static str) -> Response<BoxBody<Byte
     Response::builder()
         .status(status)
         .header(SERVER, "Microsoft-HTTPAPI/2.0")
+        .header(CONNECTION, "close")
         .header(CONTENT_LENGTH, msg.len().to_string())
         .body(Full::new(Bytes::from_static(msg.as_bytes())).boxed())
         .unwrap()
@@ -621,6 +647,7 @@ fn rate_limited_response(retry_after_secs: u64) -> Response<BoxBody<Bytes, Infal
     Response::builder()
         .status(StatusCode::TOO_MANY_REQUESTS)
         .header(SERVER, "Microsoft-HTTPAPI/2.0")
+        .header(CONNECTION, "close")
         .header(RETRY_AFTER, retry_after_secs.to_string())
         .header(CONTENT_LENGTH, "0")
         .body(empty_body())
@@ -671,6 +698,7 @@ mod tests {
             users: Default::default(),
             allowlist: TargetAllowlist::parse("192.168.1.50").unwrap(),
             trusted_proxies: parse_ipnets(proxies).unwrap(),
+            max_tcp_connections: 256,
             max_global_sessions: 64,
             max_user_sessions: 2,
             auth_max_failures: 3,

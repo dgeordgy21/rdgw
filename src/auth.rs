@@ -64,7 +64,7 @@ impl AuthService {
         scope: &'static str,
         auth_header: Option<&str>,
     ) -> AuthOutcome {
-        if let Err(retry_after) = self.ratelimit.check_ip_allowed(client_ip) {
+        if let Err(retry_after) = self.ratelimit.check_request_rate(client_ip) {
             eprintln!(
                 "[SECURITY] BLOCKED_IP client_ip={client_ip} peer_ip={peer_ip} conn_id={conn_id} retry_after={retry_after}s"
             );
@@ -524,6 +524,7 @@ mod tests {
             users,
             allowlist: TargetAllowlist::parse("192.168.1.10").unwrap(),
             trusted_proxies: Vec::new(),
+            max_tcp_connections: 256,
             max_global_sessions: 10,
             max_user_sessions: 2,
             auth_max_failures: 3,
