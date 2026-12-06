@@ -128,12 +128,12 @@ func TestResponseUnauth(t *testing.T) {
 		t.Errorf("expected Server header Microsoft-HTTPAPI/2.0, got %s", server)
 	}
 	wwwAuthHeaders := res1.Header.Values("WWW-Authenticate")
-	if len(wwwAuthHeaders) != 3 {
-		t.Errorf("expected 3 WWW-Authenticate headers (Basic, Negotiate, NTLM), got %v", wwwAuthHeaders)
+	if len(wwwAuthHeaders) != 2 {
+		t.Errorf("expected 2 WWW-Authenticate headers (NTLM, Basic), got %v", wwwAuthHeaders)
 	}
 	for _, h := range wwwAuthHeaders {
-		if strings.HasPrefix(h, "Digest") {
-			t.Errorf("unexpected Digest header: %s", h)
+		if strings.HasPrefix(h, "Digest") || strings.HasPrefix(h, "Negotiate") {
+			t.Errorf("unexpected header: %s", h)
 		}
 	}
 
@@ -156,28 +156,28 @@ func TestAuth(t *testing.T) {
 
 	// 1. Missing Authorization header
 	rec := httptest.NewRecorder()
-	if _, ok := auth(ctx, "", rec); ok {
+	if _, ok := auth(ctx, "", "", rec); ok {
 		t.Errorf("expected auth to fail for empty header")
 	}
 
 	// 2. Valid Basic auth
 	rec = httptest.NewRecorder()
 	authHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte("user1:pass1"))
-	if user, ok := auth(ctx, authHeader, rec); !ok || user != "user1" {
+	if user, ok := auth(ctx, "", authHeader, rec); !ok || user != "user1" {
 		t.Errorf("expected (user1, true), got (%q, %v)", user, ok)
 	}
 
 	// 3. Invalid Basic password
 	rec = httptest.NewRecorder()
 	authHeaderWrong := "Basic " + base64.StdEncoding.EncodeToString([]byte("user1:wrongpass"))
-	if _, ok := auth(ctx, authHeaderWrong, rec); ok {
+	if _, ok := auth(ctx, "", authHeaderWrong, rec); ok {
 		t.Errorf("expected auth to fail for wrong password")
 	}
 
 	// 4. Unknown user with empty password must NOT succeed
 	rec = httptest.NewRecorder()
 	unknownEmpty := "Basic " + base64.StdEncoding.EncodeToString([]byte("unknown:"))
-	if _, ok := auth(ctx, unknownEmpty, rec); ok {
+	if _, ok := auth(ctx, "", unknownEmpty, rec); ok {
 		t.Errorf("expected auth to fail for unknown user with empty password")
 	}
 
@@ -192,7 +192,7 @@ func TestAuth(t *testing.T) {
 	}
 	for _, h := range malformedHeaders {
 		rec = httptest.NewRecorder()
-		if _, ok := auth(ctx, h, rec); ok {
+		if _, ok := auth(ctx, "", h, rec); ok {
 			t.Errorf("expected auth to fail for malformed header %q", h)
 		}
 		if rec.Code != http.StatusUnauthorized {
@@ -201,12 +201,13 @@ func TestAuth(t *testing.T) {
 	}
 }
 
-func TestAuth_NTLMConnectionIsolation(t *testing.T) {
+func TestAuth_NTLMConnectionIsolationAndProxyStore(t *testing.T) {
+	connID := "{22222222-3333-4444-5555-666666666666}"
 	ctx1 := context.WithValue(context.Background(), ntlmSessionKey, &NtlmSessionContainer{})
 	rec1 := httptest.NewRecorder()
 
 	authHeader := "NTLM " + base64.StdEncoding.EncodeToString([]byte("dummy-negotiate-token"))
-	if _, ok := auth(ctx1, authHeader, rec1); ok {
+	if _, ok := auth(ctx1, connID, authHeader, rec1); ok {
 		t.Errorf("expected NTLM negotiate step to return false")
 	}
 	if rec1.Code != http.StatusUnauthorized {
@@ -221,10 +222,30 @@ func TestAuth_NTLMConnectionIsolation(t *testing.T) {
 		t.Errorf("expected NTLM session to be created in container 1")
 	}
 
+	// Challenge is also stored by connID for reverse proxies that open a new upstream TCP socket
+	if sess := ntlmStore.Take(connID); sess == nil {
+		t.Errorf("expected NTLM challenge to be retrievable by connID")
+	}
+	if sess := ntlmStore.Take(connID); sess != nil {
+		t.Errorf("expected NTLM challenge to be single-use")
+	}
+
 	ctx2 := context.WithValue(context.Background(), ntlmSessionKey, &NtlmSessionContainer{})
 	container2, _ := ctx2.Value(ntlmSessionKey).(*NtlmSessionContainer)
 	if container2.Session != nil {
 		t.Errorf("expected fresh connection context to have nil NTLM session")
+	}
+}
+
+func TestLoadCredentials_SpecialChars(t *testing.T) {
+	restore := backupUserMap()
+	defer restore()
+
+	if err := loadCredentials(nil, "alice:Pa$$w0rd!"); err != nil {
+		t.Fatalf("failed to load credentials with $$ and !: %v", err)
+	}
+	if pass, ok := checkAuth("alice"); !ok || pass != "Pa$$w0rd!" {
+		t.Errorf("expected (Pa$$w0rd!, true), got (%q, %v)", pass, ok)
 	}
 }
 

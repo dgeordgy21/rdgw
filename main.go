@@ -38,7 +38,15 @@ var (
 	allowMatchers []targetMatcher
 
 	sessionMgr = NewSessionManager()
+	ntlmStore  = newNtlmChallengeStore()
+	debugMode  bool
 )
+
+func debugf(format string, args ...any) {
+	if debugMode {
+		log.Printf("[DEBUG] "+format, args...)
+	}
+}
 
 type targetMatcher struct {
 	host string
@@ -173,9 +181,9 @@ func responseUnauth(w http.ResponseWriter, chaMsg string) {
 	if chaMsg != "" {
 		w.Header().Set("WWW-Authenticate", chaMsg)
 	} else {
-		w.Header().Add("WWW-Authenticate", `Basic realm="RDGW"`)
-		w.Header().Add("WWW-Authenticate", "Negotiate")
+		// Advertise NTLM and Basic (omit Negotiate so Windows mstsc uses raw NTLMSSP instead of SPNEGO ASN.1)
 		w.Header().Add("WWW-Authenticate", "NTLM")
+		w.Header().Add("WWW-Authenticate", `Basic realm="RDGW"`)
 	}
 	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusUnauthorized)
@@ -190,21 +198,77 @@ type NtlmSessionContainer struct {
 	Session ntlm.ServerSession
 }
 
-func authNtlm(ctx context.Context, rw http.ResponseWriter, scheme, token string) (string, bool) {
-	container, _ := ctx.Value(ntlmSessionKey).(*NtlmSessionContainer)
-	if container == nil {
-		responseUnauth(rw, "")
-		return "", false
-	}
+type ntlmChallengeEntry struct {
+	session   ntlm.ServerSession
+	expiresAt time.Time
+}
 
+type ntlmChallengeStore struct {
+	mu      sync.Mutex
+	entries map[string]ntlmChallengeEntry
+}
+
+func newNtlmChallengeStore() *ntlmChallengeStore {
+	return &ntlmChallengeStore{
+		entries: make(map[string]ntlmChallengeEntry),
+	}
+}
+
+func (s *ntlmChallengeStore) Put(connID string, session ntlm.ServerSession) {
+	if !isValidConnID(connID) {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, v := range s.entries {
+		if now.After(v.expiresAt) {
+			delete(s.entries, k)
+		}
+	}
+	if len(s.entries) >= 1024 {
+		return
+	}
+	s.entries[connID] = ntlmChallengeEntry{
+		session:   session,
+		expiresAt: now.Add(30 * time.Second),
+	}
+}
+
+func (s *ntlmChallengeStore) Take(connID string) ntlm.ServerSession {
+	if !isValidConnID(connID) {
+		return nil
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[connID]
+	if !ok {
+		return nil
+	}
+	delete(s.entries, connID)
+	if now.After(entry.expiresAt) {
+		return nil
+	}
+	return entry.session
+}
+
+func authNtlm(ctx context.Context, connID string, rw http.ResponseWriter, scheme, token string) (string, bool) {
 	data, err := base64.StdEncoding.DecodeString(token)
 	if err != nil || len(data) == 0 {
+		debugf("auth %s: invalid base64 token", scheme)
 		responseUnauth(rw, "")
 		return "", false
 	}
 
-	container.mu.Lock()
-	defer container.mu.Unlock()
+	// If client sent SPNEGO ASN.1 (0x60) under Negotiate, ask for raw NTLM
+	if data[0] == 0x60 {
+		debugf("auth %s: SPNEGO token received, requesting raw NTLM", scheme)
+		responseUnauth(rw, "")
+		return "", false
+	}
+
+	container, _ := ctx.Value(ntlmSessionKey).(*NtlmSessionContainer)
 
 	authMessage, err := ntlm.ParseAuthenticateMessage(data, int(ntlm.Version2))
 	if err != nil {
@@ -220,74 +284,103 @@ func authNtlm(ctx context.Context, rw http.ResponseWriter, scheme, token string)
 			responseUnauth(rw, "")
 			return "", false
 		}
-		container.Session = session
+		if container != nil {
+			container.mu.Lock()
+			container.Session = session
+			container.mu.Unlock()
+		}
+		ntlmStore.Put(connID, session)
+		debugf("auth %s: Type 1 received -> sending Type 2 challenge (connID=%q)", scheme, connID)
 		chaMsg := scheme + " " + base64.StdEncoding.EncodeToString(challenge.Bytes())
 		responseUnauth(rw, chaMsg)
 		return "", false
 	}
 
-	if container.Session == nil {
+	var session ntlm.ServerSession
+	if container != nil {
+		container.mu.Lock()
+		session = container.Session
+		container.Session = nil
+		container.mu.Unlock()
+	}
+	if session == nil {
+		// Fallback for reverse proxies that open a new upstream TCP connection between Type 1 and Type 3
+		session = ntlmStore.Take(connID)
+	} else {
+		_ = ntlmStore.Take(connID)
+	}
+	if session == nil {
+		debugf("auth %s: Type 3 received but no active NTLM challenge (connID=%q)", scheme, connID)
 		responseUnauth(rw, "")
 		return "", false
 	}
-	session := container.Session
-	container.Session = nil
 
 	username := authMessage.UserName.String()
 	domain := authMessage.DomainName.String()
 	password, ok := checkAuth(username)
 	if !ok {
+		debugf("auth %s: Type 3 unknown user %q (domain=%q)", scheme, username, domain)
 		responseUnauth(rw, "")
 		return "", false
 	}
 
 	session.SetUserInfo(username, password, domain)
 	if err := session.ProcessAuthenticateMessage(authMessage); err != nil {
+		debugf("auth %s: Type 3 verification failed for user=%q domain=%q: %v", scheme, username, domain, err)
 		responseUnauth(rw, "")
 		return "", false
 	}
+	debugf("auth %s: authenticated user=%q domain=%q", scheme, username, domain)
 	return username, true
 }
 
-func auth(ctx context.Context, authHeader string, rw http.ResponseWriter) (string, bool) {
+func auth(ctx context.Context, connID, authHeader string, rw http.ResponseWriter) (string, bool) {
 	scheme, token, ok := strings.Cut(strings.TrimSpace(authHeader), " ")
 	if !ok {
+		debugf("auth: missing Authorization header -> 401")
 		responseUnauth(rw, "")
 		return "", false
 	}
 	token = strings.TrimSpace(token)
 	if token == "" {
+		debugf("auth: empty token for scheme %q -> 401", scheme)
 		responseUnauth(rw, "")
 		return "", false
 	}
 
 	switch {
 	case strings.EqualFold(scheme, "NTLM"):
-		return authNtlm(ctx, rw, "NTLM", token)
+		return authNtlm(ctx, connID, rw, "NTLM", token)
 	case strings.EqualFold(scheme, "Negotiate"):
-		return authNtlm(ctx, rw, "Negotiate", token)
+		return authNtlm(ctx, connID, rw, "Negotiate", token)
 	case strings.EqualFold(scheme, "Basic"):
 		decoded, err := base64.StdEncoding.DecodeString(token)
 		if err != nil {
+			debugf("auth Basic: invalid base64")
 			responseUnauth(rw, "")
 			return "", false
 		}
 		username, password, hasColon := strings.Cut(string(decoded), ":")
 		if !hasColon {
+			debugf("auth Basic: missing colon separator")
 			responseUnauth(rw, "")
 			return "", false
 		}
 		expectedPass, exists := checkAuth(username)
 		if !exists {
+			debugf("auth Basic: unknown user %q", username)
 			responseUnauth(rw, "")
 			return "", false
 		}
 		if subtle.ConstantTimeCompare([]byte(password), []byte(expectedPass)) == 1 {
+			debugf("auth Basic: authenticated user=%q", username)
 			return username, true
 		}
+		debugf("auth Basic: invalid password for user=%q", username)
 		responseUnauth(rw, "")
 		return "", false
 	default:
+		debugf("auth: unsupported scheme %q -> 401", scheme)
 		responseUnauth(rw, "")
 		return "", false
 	}
@@ -427,6 +520,7 @@ func handle(IN io.ReadCloser, OUT io.Writer, username string) error {
 		if err != nil {
 			return fmt.Errorf("target validation failed for user %q: %w", username, err)
 		}
+		debugf("channel open user=%q target=%s:%d resolved=%s", username, targetHost, port, dialAddr)
 
 		randBlob, err := createRandom(20)
 		if err != nil {
@@ -451,8 +545,10 @@ func handle(IN io.ReadCloser, OUT io.Writer, username string) error {
 
 		rdp, err := net.DialTimeout("tcp4", dialAddr, 10*time.Second)
 		if err != nil {
+			debugf("tcp4 dial failed to %s: %v", dialAddr, err)
 			return err
 		}
+		debugf("tcp4 connected to %s for user=%q", dialAddr, username)
 
 		var wg sync.WaitGroup
 		var closeOnce sync.Once
@@ -538,6 +634,10 @@ func handle(IN io.ReadCloser, OUT io.Writer, username string) error {
 }
 
 func httpHandler(w http.ResponseWriter, r *http.Request) {
+	id := r.Header.Get("Rdg-Connection-Id")
+	debugf("http %s %s remote=%s connID=%q upgrade=%q hasAuth=%v",
+		r.Method, r.URL.Path, r.RemoteAddr, id, r.Header.Get("Upgrade"), r.Header.Get("Authorization") != "")
+
 	switch r.Method {
 	case "RDG_IN_DATA", "RPC_IN_DATA", "RDG_OUT_DATA", "RPC_OUT_DATA":
 	default:
@@ -545,13 +645,11 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id := r.Header.Get("Rdg-Connection-Id")
-
 	if r.Method == "RDG_IN_DATA" || r.Method == "RPC_IN_DATA" {
 		var username string
 		if authHeader := r.Header.Get("Authorization"); authHeader != "" {
 			var ok bool
-			username, ok = auth(r.Context(), authHeader, w)
+			username, ok = auth(r.Context(), id, authHeader, w)
 			if !ok {
 				return
 			}
@@ -561,6 +659,7 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 		// ClaimIn ensures a matching active authenticated RDG_OUT_DATA session exists and can only be claimed once.
 		outSock, err := sessionMgr.ClaimIn(r.Context(), id, username, 2*time.Second)
 		if err != nil {
+			debugf("%s ClaimIn failed connID=%q err=%v", r.Method, id, err)
 			if errors.Is(err, ErrSessionNotFound) {
 				responseUnauth(w, "")
 				return
@@ -571,6 +670,7 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 		if !UpgradeForHTTP(w, false) {
 			return
 		}
+		debugf("%s accepted connID=%q owner=%q", r.Method, id, outSock.Owner)
 		defer r.Body.Close()
 		defer outSock.Close()
 
@@ -580,7 +680,7 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	username, ok := auth(r.Context(), r.Header.Get("Authorization"), w)
+	username, ok := auth(r.Context(), id, r.Header.Get("Authorization"), w)
 	if !ok {
 		return
 	}
@@ -591,6 +691,7 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 		if sock == nil {
 			return
 		}
+		debugf("%s WebSocket upgraded user=%q connID=%q", r.Method, username, id)
 		go func() {
 			defer func() {
 				if rec := recover(); rec != nil {
@@ -607,6 +708,7 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 
 	outSock := newHttpSock(id, username, w)
 	if err := sessionMgr.Register(outSock); err != nil {
+		debugf("%s Register failed connID=%q err=%v", r.Method, id, err)
 		http.Error(w, "invalid connection id", http.StatusBadRequest)
 		return
 	}
@@ -615,11 +717,13 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 	if !UpgradeForHTTP(w, true) {
 		return
 	}
+	debugf("%s HTTP stream started user=%q connID=%q", r.Method, username, id)
 
 	select {
 	case <-outSock.Done():
 	case <-r.Context().Done():
 	}
+	debugf("%s HTTP stream ended user=%q connID=%q", r.Method, username, id)
 }
 
 func loadCredentials(args []string, envSpec string) error {
@@ -676,7 +780,10 @@ func main() {
 	allowSpec := flag.String("allow", os.Getenv("RDGW_ALLOW_TARGETS"), "comma-separated allowed target hosts/CIDRs (empty blocks loopback/link-local by default)")
 	tlsCert := flag.String("tls-cert", os.Getenv("RDGW_TLS_CERT"), "optional path to TLS certificate")
 	tlsKey := flag.String("tls-key", os.Getenv("RDGW_TLS_KEY"), "optional path to TLS private key")
+	debugFlag := flag.Bool("debug", strings.EqualFold(strings.TrimSpace(os.Getenv("RDGW_DEBUG")), "true") || os.Getenv("RDGW_DEBUG") == "1", "enable verbose non-secret debug logging")
 	flag.Parse()
+
+	debugMode = *debugFlag
 
 	if err := loadCredentials(flag.Args(), os.Getenv("RDGW_CREDENTIALS")); err != nil {
 		log.Fatalf("configuration error: %v", err)
@@ -707,7 +814,7 @@ func main() {
 		_ = server.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("rdgw listening on %s", *listenAddr)
+	log.Printf("rdgw listening on %s (debug=%v)", *listenAddr, debugMode)
 	var serveErr error
 	if *tlsCert != "" || *tlsKey != "" {
 		if *tlsCert == "" || *tlsKey == "" {
