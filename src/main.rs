@@ -90,9 +90,6 @@ async fn main() {
     let auth = AuthService::new(&config, Arc::clone(&ratelimit));
     let sessions = SessionManager::new(config.max_global_sessions, config.max_user_sessions);
 
-    let mut usernames: Vec<&str> = config.users.keys().map(String::as_str).collect();
-    usernames.sort_unstable();
-
     let listen_addr = config.listen_addr;
     let state = Arc::new(AppState {
         config,
@@ -100,6 +97,9 @@ async fn main() {
         auth,
         sessions,
     });
+
+    let mut usernames: Vec<&str> = state.config.users.keys().map(String::as_str).collect();
+    usernames.sort_unstable();
 
     let listener = match TcpListener::bind(listen_addr).await {
         Ok(l) => l,
