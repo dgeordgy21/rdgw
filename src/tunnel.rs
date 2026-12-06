@@ -19,6 +19,7 @@ use crate::policy::{TargetAllowlist, resolve_and_validate_target};
 pub const MAX_HTTP_PACKET_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
 const MAX_WS_MESSAGE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 const MAX_RDP_READ_BUFFER: usize = 256 * 1024;
+const MAX_CHANNELS_PER_TUNNEL: usize = 5;
 const UDP_PORT: u16 = 3391;
 
 pub enum InboundSource {
@@ -230,11 +231,22 @@ pub async fn run_tunnel(
     ];
     write_http_packet(&out_tx, 0x07, &auth_resp).await?;
 
-    // 4. Channel loop (1 active RDP channel at a time)
+    // 4. Channel loop (1 active RDP channel at a time, capped against target brute-force)
+    let mut channel_count = 0usize;
     loop {
         let (ptype, body) = reader.read_packet().await?;
         if ptype != 0x08 {
             return Ok(());
+        }
+        channel_count += 1;
+        if channel_count > MAX_CHANNELS_PER_TUNNEL {
+            eprintln!(
+                "[SECURITY] MAX_CHANNELS_EXCEEDED client_ip={client_ip} user={username:?} conn_id={conn_id} count={channel_count}"
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "maximum channels per tunnel exceeded",
+            ));
         }
 
         let (target_host, port) = parse_channel_target(&body)?;
