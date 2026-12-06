@@ -20,7 +20,8 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::policy::{TargetAllowlist, resolve_and_validate_target};
 
 pub const MAX_HTTP_PACKET_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
-const MAX_WS_MESSAGE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
+pub const MAX_WS_MESSAGE_SIZE: usize = MAX_HTTP_PACKET_SIZE; // 4 MiB
+pub const MAX_INBOUND_BUFFER_SIZE: usize = MAX_HTTP_PACKET_SIZE + 8; // 4 MiB + 8-byte lookahead header
 const MAX_RDP_READ_BUFFER: usize = 256 * 1024;
 const MAX_CHANNELS_PER_TUNNEL: usize = 5;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -31,6 +32,8 @@ const UDP_PORT: u16 = 3391;
 pub enum InboundSource {
     Http(Incoming),
     WebSocket(SplitStream<WebSocketStream<TokioIo<Upgraded>>>),
+    #[cfg(test)]
+    TestChunks(std::collections::VecDeque<Bytes>),
 }
 
 struct PacketReader {
@@ -50,6 +53,20 @@ impl PacketReader {
         }
     }
 
+    fn append_bounded(&mut self, chunk: &[u8]) -> io::Result<()> {
+        let new_len = self.buf.len().checked_add(chunk.len()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "inbound buffer size overflow")
+        })?;
+        if new_len > MAX_INBOUND_BUFFER_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "inbound buffer exceeded maximum packet limit",
+            ));
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(())
+    }
+
     async fn read_more(&mut self) -> io::Result<bool> {
         if self.eof {
             return Ok(false);
@@ -60,13 +77,7 @@ impl PacketReader {
                     let frame = frame_res.map_err(|e| io::Error::other(format!("http body error: {e}")))?;
                     if let Ok(data) = frame.into_data() {
                         if !data.is_empty() {
-                            if self.buf.len().saturating_add(data.len()) > MAX_HTTP_PACKET_SIZE + 8 {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "inbound buffer exceeded maximum packet limit",
-                                ));
-                            }
-                            self.buf.extend_from_slice(&data);
+                            self.append_bounded(&data)?;
                             return Ok(true);
                         }
                     }
@@ -91,7 +102,7 @@ impl PacketReader {
                                 ));
                             }
                             if !slice.is_empty() {
-                                self.buf.extend_from_slice(slice);
+                                self.append_bounded(slice)?;
                                 return Ok(true);
                             }
                         }
@@ -111,6 +122,17 @@ impl PacketReader {
                                 "unexpected non-binary websocket frame",
                             ));
                         }
+                    }
+                }
+                self.eof = true;
+                Ok(false)
+            }
+            #[cfg(test)]
+            InboundSource::TestChunks(chunks) => {
+                while let Some(chunk) = chunks.pop_front() {
+                    if !chunk.is_empty() {
+                        self.append_bounded(&chunk)?;
+                        return Ok(true);
                     }
                 }
                 self.eof = true;
@@ -478,5 +500,37 @@ mod tests {
         let (host, port) = parse_channel_target(&body).unwrap();
         assert_eq!(host, "10.0.10.20");
         assert_eq!(port, 3389);
+    }
+
+    #[tokio::test]
+    async fn rejects_inbound_chunks_exceeding_max_buffer_before_extending() {
+        let mut hdr = vec![0x0au8, 0, 0, 0];
+        hdr.extend_from_slice(&(MAX_HTTP_PACKET_SIZE as u32).to_le_bytes());
+
+        let mut chunks = std::collections::VecDeque::new();
+        let mut first = Vec::with_capacity(8 + 2 * 1024 * 1024);
+        first.extend_from_slice(&hdr);
+        first.resize(8 + 2 * 1024 * 1024, 0x41);
+        chunks.push_back(Bytes::from(first));
+        // Second chunk pushes buffered payload past MAX_INBOUND_BUFFER_SIZE (4 MiB + 8)
+        chunks.push_back(Bytes::from(vec![0x42u8; 2 * 1024 * 1024 + 64]));
+
+        let mut reader = PacketReader::new(InboundSource::TestChunks(chunks), None);
+        let err = reader.read_packet().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(reader.buf.len() <= MAX_INBOUND_BUFFER_SIZE);
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_packet_length_header() {
+        let mut hdr = vec![0x0au8, 0, 0, 0];
+        hdr.extend_from_slice(&((MAX_HTTP_PACKET_SIZE as u32) + 1).to_le_bytes());
+
+        let mut chunks = std::collections::VecDeque::new();
+        chunks.push_back(Bytes::from(hdr));
+
+        let mut reader = PacketReader::new(InboundSource::TestChunks(chunks), None);
+        let err = reader.read_packet().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

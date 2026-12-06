@@ -1,15 +1,18 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_TRACKED_ENTRIES: usize = 10_000;
-const MAX_CHALLENGE_REQUESTS_PER_WINDOW: u32 = 60;
+pub const MAX_AUTH_REQUESTS_PER_WINDOW: u32 = 180;
+pub const MAX_INVALID_REQUESTS_PER_WINDOW: u32 = 30;
 
 #[derive(Clone, Debug)]
 struct IpState {
-    window_start: Instant,
-    request_count: u32,
+    auth_window_start: Instant,
+    auth_count: u32,
+    invalid_window_start: Instant,
+    invalid_count: u32,
     failures: u32,
     failure_window_start: Instant,
     locked_until: Option<Instant>,
@@ -49,8 +52,10 @@ impl RateLimitInner {
         }
         self.ip_lru.insert(seq, ip);
         self.ips.entry(ip).or_insert(IpState {
-            window_start: now,
-            request_count: 0,
+            auth_window_start: now,
+            auth_count: 0,
+            invalid_window_start: now,
+            invalid_count: 0,
             failures: 0,
             failure_window_start: now,
             locked_until: None,
@@ -63,7 +68,10 @@ impl RateLimitInner {
             return;
         }
         self.ips.retain(|_, v| {
-            v.locked_until.is_some_and(|u| now < u) || now.duration_since(v.window_start) < window
+            v.locked_until.is_some_and(|u| now < u)
+                || now.duration_since(v.auth_window_start) < window
+                || now.duration_since(v.invalid_window_start) < window
+                || now.duration_since(v.failure_window_start) < window
         });
         self.ip_lru.retain(|_, k| self.ips.contains_key(k));
 
@@ -175,8 +183,17 @@ impl AuthRateLimiter {
         Ok(())
     }
 
-    /// Enforces both IP ban status and per-window request rate limit (increments once).
-    pub fn check_request_rate(&self, ip: IpAddr) -> Result<(), u64> {
+    /// Enforces IP ban status and the authentication handshake rate limit.
+    pub fn check_auth_rate(&self, ip: IpAddr) -> Result<(), u64> {
+        self.check_bucket_rate(ip, true, MAX_AUTH_REQUESTS_PER_WINDOW)
+    }
+
+    /// Enforces IP ban status and a stricter rate limit for invalid/malformed HTTP requests (400/405).
+    pub fn check_invalid_request_rate(&self, ip: IpAddr) -> Result<(), u64> {
+        self.check_bucket_rate(ip, false, MAX_INVALID_REQUESTS_PER_WINDOW)
+    }
+
+    fn check_bucket_rate(&self, ip: IpAddr, is_auth: bool, limit: u32) -> Result<(), u64> {
         let now = Instant::now();
         let mut guard = self.inner.lock().expect("ratelimit mutex poisoned");
         if !guard.ips.contains_key(&ip) {
@@ -194,16 +211,22 @@ impl AuthRateLimiter {
             entry.failure_window_start = now;
         }
 
-        if now.duration_since(entry.window_start) >= self.window {
-            entry.window_start = now;
-            entry.request_count = 0;
+        let (window_start, count) = if is_auth {
+            (&mut entry.auth_window_start, &mut entry.auth_count)
+        } else {
+            (&mut entry.invalid_window_start, &mut entry.invalid_count)
+        };
+
+        if now.duration_since(*window_start) >= self.window {
+            *window_start = now;
+            *count = 0;
         }
 
-        entry.request_count = entry.request_count.saturating_add(1);
-        if entry.request_count > MAX_CHALLENGE_REQUESTS_PER_WINDOW {
+        *count = count.saturating_add(1);
+        if *count > limit {
             return Err(self
                 .window
-                .saturating_sub(now.duration_since(entry.window_start))
+                .saturating_sub(now.duration_since(*window_start))
                 .as_secs()
                 .max(1));
         }
@@ -296,14 +319,62 @@ impl AuthRateLimiter {
         }
     }
 
-    pub fn record_auth_success(&self, ip: IpAddr, username: &str) {
+    /// Clears only the per-user failure state on success.
+    /// IP failure counters and IP lockouts remain strictly independent so a valid
+    /// login from another user behind a shared NAT/proxy IP cannot reset IP brute-force protection.
+    pub fn record_auth_success(&self, username: &str) {
         let mut guard = self.inner.lock().expect("ratelimit mutex poisoned");
-        if let Some(ip_entry) = guard.ips.get_mut(&ip) {
-            ip_entry.failures = 0;
-            ip_entry.locked_until = None;
-        }
         if let Some(removed) = guard.users.remove(username) {
             guard.user_lru.remove(&removed.lru_seq);
+        }
+    }
+}
+
+pub struct IpConnectionLimiter {
+    max_per_ip: usize,
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+pub struct IpConnGuard {
+    limiter: Arc<IpConnectionLimiter>,
+    ip: IpAddr,
+}
+
+impl IpConnectionLimiter {
+    pub fn new(max_per_ip: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_per_ip: max_per_ip.max(1),
+            counts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IpConnGuard> {
+        let mut guard = self.counts.lock().expect("ip connection limiter mutex poisoned");
+        let current = guard.get(&ip).copied().unwrap_or(0);
+        if current >= self.max_per_ip {
+            return None;
+        }
+        guard.insert(ip, current + 1);
+        Some(IpConnGuard {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+impl Drop for IpConnGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .limiter
+            .counts
+            .lock()
+            .expect("ip connection limiter mutex poisoned");
+        if let Some(count) = guard.get_mut(&self.ip) {
+            if *count <= 1 {
+                guard.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
         }
     }
 }
@@ -313,35 +384,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn locks_out_ip_after_max_failures_and_resets_on_success() {
+    fn locks_out_ip_on_max_failures_independently_of_user_success() {
         let rl = AuthRateLimiter::new(3, Duration::from_secs(60), Duration::from_secs(120));
         let ip: IpAddr = "203.0.113.10".parse().unwrap();
 
         assert!(rl.check_ip_banned(ip).is_ok());
-        assert!(rl.check_request_rate(ip).is_ok());
+        assert!(rl.check_auth_rate(ip).is_ok());
         assert!(rl.record_auth_failure(ip, Some("alice")).locked_for_secs.is_none());
         assert!(rl.record_auth_failure(ip, Some("alice")).locked_for_secs.is_none());
+
+        // Another user succeeding on the same NAT IP must NOT reset IP failures
+        rl.record_auth_success("bob");
+        assert!(rl.check_ip_banned(ip).is_ok());
+
+        // Next failure immediately triggers IP ban (3/3)
         assert_eq!(rl.record_auth_failure(ip, Some("alice")).locked_for_secs, Some(120));
         assert!(rl.check_ip_banned(ip).is_err());
-        assert!(rl.check_request_rate(ip).is_err());
+        assert!(rl.check_auth_rate(ip).is_err());
 
-        rl.record_auth_success(ip, "alice");
-        assert!(rl.check_ip_banned(ip).is_ok());
-        assert!(rl.check_request_rate(ip).is_ok());
+        // User success does NOT unlock a banned IP
+        rl.record_auth_success("alice");
+        assert!(rl.check_user_allowed("alice").is_ok());
+        assert!(rl.check_ip_banned(ip).is_err());
+        assert!(rl.check_auth_rate(ip).is_err());
     }
 
     #[test]
-    fn check_ip_banned_does_not_consume_request_rate_quota() {
-        let rl = AuthRateLimiter::new(3, Duration::from_secs(60), Duration::from_secs(120));
+    fn differentiates_auth_and_invalid_request_rate_limits() {
+        let rl = AuthRateLimiter::new(5, Duration::from_secs(60), Duration::from_secs(120));
         let ip: IpAddr = "203.0.113.20".parse().unwrap();
 
-        for _ in 0..200 {
+        // Non-incrementing ban check never consumes either quota
+        for _ in 0..300 {
             assert!(rl.check_ip_banned(ip).is_ok());
         }
-        for _ in 0..MAX_CHALLENGE_REQUESTS_PER_WINDOW {
-            assert!(rl.check_request_rate(ip).is_ok());
+
+        // Invalid request bucket is capped at 30 without impacting valid auth handshakes
+        for _ in 0..MAX_INVALID_REQUESTS_PER_WINDOW {
+            assert!(rl.check_invalid_request_rate(ip).is_ok());
         }
-        assert!(rl.check_request_rate(ip).is_err());
+        assert!(rl.check_invalid_request_rate(ip).is_err());
+
+        // Auth handshake quota remains fully intact and allows 180 req/window behind shared NAT
+        for _ in 0..MAX_AUTH_REQUESTS_PER_WINDOW {
+            assert!(rl.check_auth_rate(ip).is_ok());
+        }
+        assert!(rl.check_auth_rate(ip).is_err());
     }
 
     #[test]
@@ -357,10 +445,26 @@ mod tests {
         // Flood with more distinct IPs than max_entries (4)
         for octet in 10..20u8 {
             let flood_ip: IpAddr = format!("203.0.113.{octet}").parse().unwrap();
-            assert!(rl.check_request_rate(flood_ip).is_ok());
+            assert!(rl.check_auth_rate(flood_ip).is_ok());
         }
 
         // Banned attacker IP must remain banned
         assert!(rl.check_ip_banned(attacker).is_err());
+    }
+
+    #[test]
+    fn caps_concurrent_connections_per_ip_and_releases_on_drop() {
+        let limiter = IpConnectionLimiter::new(2);
+        let ip1: IpAddr = "198.51.100.5".parse().unwrap();
+        let ip2: IpAddr = "198.51.100.6".parse().unwrap();
+
+        let g1 = limiter.try_acquire(ip1).unwrap();
+        let g2 = limiter.try_acquire(ip1).unwrap();
+        assert!(limiter.try_acquire(ip1).is_none());
+        assert!(limiter.try_acquire(ip2).is_some());
+
+        drop(g1);
+        assert!(limiter.try_acquire(ip1).is_some());
+        drop(g2);
     }
 }

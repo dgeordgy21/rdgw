@@ -27,13 +27,13 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::auth::{AuthOutcome, AuthService};
 use crate::config::Config;
-use crate::ratelimit::AuthRateLimiter;
+use crate::ratelimit::{AuthRateLimiter, IpConnGuard, IpConnectionLimiter};
 use crate::session::{SessionError, SessionGuard, SessionManager, is_valid_conn_id};
-use crate::tunnel::{InboundSource, run_tunnel};
+use crate::tunnel::{InboundSource, MAX_HTTP_PACKET_SIZE, MAX_WS_MESSAGE_SIZE, run_tunnel};
 
 const PREAMBLE_BYTES: &[u8] = &[0xab, 0xcd, 0xab, 0xcd, 0xab, 0xcd, 0xab, 0xcd, 0xab, 0xcd];
 
@@ -42,6 +42,9 @@ struct AppState {
     ratelimit: Arc<AuthRateLimiter>,
     auth: AuthService,
     sessions: Arc<SessionManager>,
+    peer_conn_limiter: Arc<IpConnectionLimiter>,
+    client_conn_limiter: Arc<IpConnectionLimiter>,
+    last_per_ip_limit_log: Mutex<Option<Instant>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +57,7 @@ struct ClientAddr {
 struct ChannelBody {
     rx: mpsc::Receiver<Bytes>,
     _guard: Option<SessionGuard>,
+    _conn_guard: Option<IpConnGuard>,
 }
 
 impl Body for ChannelBody {
@@ -91,11 +95,19 @@ async fn main() {
     let sessions = SessionManager::new(config.max_global_sessions, config.max_user_sessions);
 
     let listen_addr = config.listen_addr;
+    let max_tcp_connections = config.max_tcp_connections;
+    let max_tcp_per_ip = config.max_tcp_per_ip;
+    let peer_conn_limiter = IpConnectionLimiter::new(max_tcp_per_ip);
+    let client_conn_limiter = IpConnectionLimiter::new(max_tcp_per_ip);
+
     let state = Arc::new(AppState {
         config,
         ratelimit,
         auth,
         sessions,
+        peer_conn_limiter,
+        client_conn_limiter,
+        last_per_ip_limit_log: Mutex::new(None),
     });
 
     let listener = match TcpListener::bind(listen_addr).await {
@@ -106,12 +118,11 @@ async fn main() {
         }
     };
 
-    let max_tcp_connections = state.config.max_tcp_connections;
     let tcp_semaphore = Arc::new(Semaphore::new(max_tcp_connections));
     let last_tcp_limit_log = Mutex::new(None);
 
     eprintln!(
-        "rdgw listening on {listen_addr} users_count={} max_tcp={max_tcp_connections} max_global={} max_per_user={} max_auth_failures={} lockout={}s basic_enabled={} debug={}",
+        "rdgw listening on {listen_addr} users_count={} max_tcp={max_tcp_connections} max_tcp_per_ip={max_tcp_per_ip} max_global={} max_per_user={} max_auth_failures={} lockout={}s basic_enabled={} debug={}",
         state.config.users.len(),
         state.config.max_global_sessions,
         state.config.max_user_sessions,
@@ -138,15 +149,28 @@ async fn main() {
                         continue;
                     }
                 };
+                let peer_ip = peer_addr.ip();
                 let Ok(permit) = tcp_semaphore.clone().try_acquire_owned() else {
                     drop(stream);
-                    log_tcp_limit_throttled(&last_tcp_limit_log, peer_addr.ip(), max_tcp_connections);
+                    log_tcp_limit_throttled(&last_tcp_limit_log, "MAX_TCP_CONNECTIONS_REACHED", peer_ip, max_tcp_connections);
                     continue;
+                };
+                let peer_guard = if !state.config.is_trusted_proxy(peer_ip) {
+                    let Some(guard) = state.peer_conn_limiter.try_acquire(peer_ip) else {
+                        drop(stream);
+                        drop(permit);
+                        log_tcp_limit_throttled(&state.last_per_ip_limit_log, "MAX_TCP_PER_IP_REACHED", peer_ip, max_tcp_per_ip);
+                        continue;
+                    };
+                    Some(guard)
+                } else {
+                    None
                 };
                 let _ = stream.set_nodelay(true);
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _peer_guard = peer_guard;
                     let io = TokioIo::new(stream);
                     let service = service_fn(move |req| {
                         let state = Arc::clone(&state);
@@ -162,7 +186,7 @@ async fn main() {
                         .await
                     {
                         if !err.is_incomplete_message() {
-                            eprintln!("http1 connection error from {}: {err}", peer_addr.ip());
+                            eprintln!("http1 connection error from {}: {err}", peer_ip);
                         }
                     }
                 });
@@ -171,12 +195,12 @@ async fn main() {
     }
 }
 
-fn log_tcp_limit_throttled(last_log: &Mutex<Option<Instant>>, peer_ip: IpAddr, limit: usize) {
+fn log_tcp_limit_throttled(last_log: &Mutex<Option<Instant>>, tag: &str, ip: IpAddr, limit: usize) {
     let now = Instant::now();
     let mut guard = last_log.lock().expect("tcp limit log mutex poisoned");
     if guard.is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(5)) {
         *guard = Some(now);
-        eprintln!("[SECURITY] MAX_TCP_CONNECTIONS_REACHED peer_ip={peer_ip} limit={limit}");
+        eprintln!("[SECURITY] {tag} ip={ip} limit={limit}");
     }
 }
 
@@ -292,6 +316,17 @@ async fn handle_http(
         return rate_limited_response(retry_after);
     }
 
+    // Enforce concurrent connection/stream limit per resolved client_ip (crucial behind reverse proxy)
+    let Some(client_conn_guard) = state.client_conn_limiter.try_acquire(addr.client_ip) else {
+        log_tcp_limit_throttled(
+            &state.last_per_ip_limit_log,
+            "MAX_CLIENT_CONNS_PER_IP_REACHED",
+            addr.client_ip,
+            state.config.max_tcp_per_ip,
+        );
+        return rate_limited_response(5);
+    };
+
     let conn_id = req
         .headers()
         .get("rdg-connection-id")
@@ -319,14 +354,14 @@ async fn handle_http(
         method.as_str(),
         "RDG_IN_DATA" | "RPC_IN_DATA" | "RDG_OUT_DATA" | "RPC_OUT_DATA"
     ) {
-        if let Err(retry_after) = state.ratelimit.check_request_rate(addr.client_ip) {
+        if let Err(retry_after) = state.ratelimit.check_invalid_request_rate(addr.client_ip) {
             return rate_limited_response(retry_after);
         }
         return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
 
     if !is_valid_conn_id(&conn_id) {
-        if let Err(retry_after) = state.ratelimit.check_request_rate(addr.client_ip) {
+        if let Err(retry_after) = state.ratelimit.check_invalid_request_rate(addr.client_ip) {
             return rate_limited_response(retry_after);
         }
         return text_response(StatusCode::BAD_REQUEST, "invalid or missing Rdg-Connection-Id");
@@ -393,6 +428,7 @@ async fn handle_http(
         let client_ip = addr.client_ip;
 
         tokio::spawn(async move {
+            let _conn_guard = client_conn_guard;
             if let Err(e) = run_tunnel(
                 InboundSource::Http(body),
                 out_tx,
@@ -484,10 +520,20 @@ async fn handle_http(
 
         tokio::spawn(async move {
             let _guard = guard;
+            let _conn_guard = client_conn_guard;
             let Ok(upgraded) = on_upgrade.await else {
                 return;
             };
-            let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+            let mut ws_config = WebSocketConfig::default();
+            ws_config.max_message_size = Some(MAX_WS_MESSAGE_SIZE);
+            ws_config.max_frame_size = Some(MAX_WS_MESSAGE_SIZE);
+            ws_config.max_write_buffer_size = MAX_HTTP_PACKET_SIZE;
+            let ws = WebSocketStream::from_raw_socket(
+                TokioIo::new(upgraded),
+                Role::Server,
+                Some(ws_config),
+            )
+            .await;
             let (mut ws_tx, ws_rx) = ws.split();
             let ws_activity = Arc::new(Notify::new());
             let ws_dead = Arc::new(Notify::new());
@@ -584,6 +630,7 @@ async fn handle_http(
     let stream_body = ChannelBody {
         rx: out_rx,
         _guard: Some(guard),
+        _conn_guard: Some(client_conn_guard),
     }
     .boxed();
 
@@ -699,6 +746,7 @@ mod tests {
             allowlist: TargetAllowlist::parse("192.168.1.50").unwrap(),
             trusted_proxies: parse_ipnets(proxies).unwrap(),
             max_tcp_connections: 256,
+            max_tcp_per_ip: 32,
             max_global_sessions: 64,
             max_user_sessions: 2,
             auth_max_failures: 3,

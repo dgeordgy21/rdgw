@@ -64,7 +64,7 @@ impl AuthService {
         scope: &'static str,
         auth_header: Option<&str>,
     ) -> AuthOutcome {
-        if let Err(retry_after) = self.ratelimit.check_request_rate(client_ip) {
+        if let Err(retry_after) = self.ratelimit.check_auth_rate(client_ip) {
             eprintln!(
                 "[SECURITY] BLOCKED_IP client_ip={client_ip} peer_ip={peer_ip} conn_id={conn_id} retry_after={retry_after}s"
             );
@@ -147,7 +147,7 @@ impl AuthService {
         };
         let password_matches: bool = pass.as_bytes().ct_eq(expected_bytes).into();
         if user_exists && password_matches {
-            self.ratelimit.record_auth_success(client_ip, user);
+            self.ratelimit.record_auth_success(user);
             eprintln!(
                 "[AUTH] OK method=Basic client_ip={client_ip} peer_ip={peer_ip} user={user:?} conn_id={conn_id}"
             );
@@ -405,7 +405,7 @@ impl AuthService {
 
         match pending.ntlm.complete_auth_token(&mut []) {
             Ok(SecurityStatus::Ok) if user_exists => {
-                self.ratelimit.record_auth_success(client_ip, &lookup_key);
+                self.ratelimit.record_auth_success(&lookup_key);
                 eprintln!(
                     "[AUTH] OK method={scheme} client_ip={client_ip} peer_ip={peer_ip} user={lookup_key:?} domain={wire_domain:?} conn_id={conn_id}"
                 );
@@ -525,6 +525,7 @@ mod tests {
             allowlist: TargetAllowlist::parse("192.168.1.10").unwrap(),
             trusted_proxies: Vec::new(),
             max_tcp_connections: 256,
+            max_tcp_per_ip: 32,
             max_global_sessions: 10,
             max_user_sessions: 2,
             auth_max_failures: 3,

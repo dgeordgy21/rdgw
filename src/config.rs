@@ -15,6 +15,7 @@ pub struct Config {
     pub allowlist: TargetAllowlist,
     pub trusted_proxies: Vec<IpNet>,
     pub max_tcp_connections: usize,
+    pub max_tcp_per_ip: usize,
     pub max_global_sessions: usize,
     pub max_user_sessions: usize,
     pub auth_max_failures: u32,
@@ -52,6 +53,7 @@ impl Config {
         let trusted_proxies = parse_ipnets(&proxies_raw)?;
 
         let max_tcp_connections = parse_usize_env("RDGW_MAX_TCP_CONNECTIONS", 256, 16, 8192)?;
+        let max_tcp_per_ip = parse_usize_env("RDGW_MAX_TCP_PER_IP", 32, 2, 1024)?;
         let max_global_sessions = parse_usize_env("RDGW_MAX_GLOBAL_SESSIONS", 64, 1, 4096)?;
         let max_user_sessions = parse_usize_env("RDGW_MAX_USER_SESSIONS", 2, 1, 128)?;
         let auth_max_failures = parse_u32_env("RDGW_AUTH_MAX_FAILURES", 5, 1, 100)?;
@@ -74,6 +76,7 @@ impl Config {
             allowlist,
             trusted_proxies,
             max_tcp_connections,
+            max_tcp_per_ip,
             max_global_sessions,
             max_user_sessions,
             auth_max_failures,
