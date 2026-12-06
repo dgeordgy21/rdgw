@@ -1,0 +1,28 @@
+[package]
+name = "rdgw-rs-poc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+description = "Hardened Rust Proof of Concept for MS-TSGU Remote Desktop Gateway using pure-Rust NTLM (sspi)"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+getrandom = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
+ipnet = "2"
+sspi = { version = "0.23.1", default-features = false }
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+tokio-tungstenite = "0.26"
+zeroize = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

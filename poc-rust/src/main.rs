@@ -1,0 +1,511 @@
+mod auth;
+mod config;
+mod policy;
+mod ratelimit;
+mod session;
+mod tunnel;
+
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Frame, Incoming};
+use hyper::header::{CONNECTION, CONTENT_LENGTH, DATE, HOST, ORIGIN, RETRY_AFTER, SERVER, UPGRADE, WWW_AUTHENTICATE};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::Role;
+
+use crate::auth::{AuthOutcome, AuthService};
+use crate::config::Config;
+use crate::ratelimit::AuthRateLimiter;
+use crate::session::{SessionError, SessionGuard, SessionManager, is_valid_conn_id};
+use crate::tunnel::{InboundSource, run_tunnel};
+
+const PREAMBLE_BYTES: &[u8] = &[0xab, 0xcd, 0xab, 0xcd, 0xab, 0xcd, 0xab, 0xcd, 0xab, 0xcd];
+
+struct AppState {
+    config: Config,
+    auth: AuthService,
+    sessions: Arc<SessionManager>,
+}
+
+struct ChannelBody {
+    rx: mpsc::Receiver<Bytes>,
+    _guard: Option<SessionGuard>,
+}
+
+impl Body for ChannelBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let config = match Config::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("configuration error: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let ratelimit = Arc::new(AuthRateLimiter::new(
+        config.auth_max_failures,
+        config.auth_window,
+        config.auth_lockout,
+    ));
+    let auth = AuthService::new(&config, Arc::clone(&ratelimit));
+    let sessions = SessionManager::new(config.max_global_sessions, config.max_user_sessions);
+
+    let listen_addr = config.listen_addr;
+    let state = Arc::new(AppState {
+        config,
+        auth,
+        sessions,
+    });
+
+    let listener = match TcpListener::bind(listen_addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("failed to bind {listen_addr}: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    eprintln!(
+        "rdgw-rs-poc listening on {listen_addr} (max_global={}, max_per_user={}, basic_enabled={}, debug={})",
+        state.config.max_global_sessions,
+        state.config.max_user_sessions,
+        state.config.allow_basic,
+        state.config.debug
+    );
+
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                eprintln!("shutdown signal received, stopping listener");
+                break;
+            }
+            accepted = listener.accept() => {
+                let (stream, peer_addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        eprintln!("accept error: {e}");
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let service = service_fn(move |req| {
+                        let state = Arc::clone(&state);
+                        async move {
+                            Ok::<_, Infallible>(handle_http(req, peer_addr, state).await)
+                        }
+                    });
+                    if let Err(err) = http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(10))
+                        .serve_connection(io, service)
+                        .with_upgrades()
+                        .await
+                    {
+                        if !err.is_incomplete_message() {
+                            eprintln!("http1 connection error from {}: {err}", peer_addr.ip());
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn resolve_client_ip(req: &Request<Incoming>, peer_addr: SocketAddr, config: &Config) -> IpAddr {
+    let peer_ip = peer_addr.ip();
+    if !config.is_trusted_proxy(peer_ip) {
+        return peer_ip;
+    }
+    if let Some(xff) = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        for part in xff.rsplit(',') {
+            if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                if !config.is_trusted_proxy(ip) {
+                    return ip;
+                }
+            }
+        }
+    }
+    if let Some(xri) = req.headers().get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        if let Ok(ip) = xri.trim().parse::<IpAddr>() {
+            return ip;
+        }
+    }
+    peer_ip
+}
+
+async fn handle_http(
+    mut req: Request<Incoming>,
+    peer_addr: SocketAddr,
+    state: Arc<AppState>,
+) -> Response<BoxBody<Bytes, Infallible>> {
+    let method = req.method().as_str().to_string();
+    if !matches!(
+        method.as_str(),
+        "RDG_IN_DATA" | "RPC_IN_DATA" | "RDG_OUT_DATA" | "RPC_OUT_DATA"
+    ) {
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+
+    let client_ip = resolve_client_ip(&req, peer_addr, &state.config);
+    let conn_id = req
+        .headers()
+        .get("rdg-connection-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if state.config.debug {
+        eprintln!(
+            "[DEBUG] http {method} {} ip={client_ip} connID={conn_id:?} upgrade={:?} hasAuth={}",
+            req.uri().path(),
+            req.headers().get(UPGRADE).and_then(|v| v.to_str().ok()).unwrap_or(""),
+            req.headers().contains_key(hyper::header::AUTHORIZATION)
+        );
+    }
+
+    if !is_valid_conn_id(&conn_id) {
+        return text_response(StatusCode::BAD_REQUEST, "invalid or missing Rdg-Connection-Id");
+    }
+
+    let auth_header = req
+        .headers()
+        .get(hyper::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    if matches!(method.as_str(), "RDG_IN_DATA" | "RPC_IN_DATA") {
+        let mut authed_user: Option<String> = None;
+        if let Some(hdr) = auth_header.as_deref() {
+            match state.auth.authenticate_header(client_ip, &conn_id, Some(hdr)) {
+                AuthOutcome::Authenticated(user) => authed_user = Some(user),
+                AuthOutcome::Challenge(cha) => return unauth_response(Some(&cha), state.config.allow_basic),
+                AuthOutcome::Unauthorized => return unauth_response(None, state.config.allow_basic),
+                AuthOutcome::RateLimited(secs) => return rate_limited_response(secs),
+            }
+        }
+
+        let claimed = match state
+            .sessions
+            .claim_in(&conn_id, authed_user.as_deref(), client_ip, Duration::from_secs(2))
+            .await
+        {
+            Ok(c) => c,
+            Err(SessionError::NotFound) => {
+                if state.config.debug {
+                    eprintln!("[DEBUG] {method} ClaimIn not found connID={conn_id}");
+                }
+                return unauth_response(None, state.config.allow_basic);
+            }
+            Err(e) => {
+                if state.config.debug {
+                    eprintln!("[DEBUG] {method} ClaimIn rejected connID={conn_id}: {e:?}");
+                }
+                return text_response(StatusCode::FORBIDDEN, "invalid or unauthorized connection id");
+            }
+        };
+
+        let body = req.into_body();
+        let allowlist = state.config.allowlist.clone();
+        let debug = state.config.debug;
+        let owner = claimed.owner;
+        let out_tx = claimed.out_tx;
+        let sessions = Arc::clone(&state.sessions);
+        let session_id = conn_id.clone();
+
+        tokio::spawn(async move {
+            if let Err(e) = run_tunnel(InboundSource::Http(body), out_tx, allowlist, owner.clone(), debug).await {
+                if debug {
+                    eprintln!("[DEBUG] IN session ended user={owner:?}: {e}");
+                }
+            }
+            sessions.remove(&session_id);
+        });
+
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(SERVER, "Microsoft-HTTPAPI/2.0")
+            .header(DATE, http_date_now())
+            .header(CONTENT_LENGTH, "0")
+            .body(empty_body())
+            .unwrap();
+    }
+
+    // RDG_OUT_DATA / RPC_OUT_DATA requires authentication
+    let username = match state
+        .auth
+        .authenticate_header(client_ip, &conn_id, auth_header.as_deref())
+    {
+        AuthOutcome::Authenticated(user) => user,
+        AuthOutcome::Challenge(cha) => return unauth_response(Some(&cha), state.config.allow_basic),
+        AuthOutcome::Unauthorized => return unauth_response(None, state.config.allow_basic),
+        AuthOutcome::RateLimited(secs) => return rate_limited_response(secs),
+    };
+
+    // Optional WebSocket upgrade
+    let is_ws_upgrade = req
+        .headers()
+        .get(UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+
+    if is_ws_upgrade {
+        if !is_allowed_ws_origin(&req, &state.config.allow_origins) {
+            return text_response(StatusCode::FORBIDDEN, "disallowed websocket origin");
+        }
+        let Some(ws_key) = req
+            .headers()
+            .get("sec-websocket-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+        else {
+            return text_response(StatusCode::BAD_REQUEST, "missing Sec-WebSocket-Key");
+        };
+
+        let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(128);
+        let guard = match state
+            .sessions
+            .register(&conn_id, &username, client_ip, out_tx.clone(), true)
+        {
+            Ok(g) => g,
+            Err(SessionError::GlobalQuotaExceeded | SessionError::UserQuotaExceeded) => {
+                return rate_limited_response(10);
+            }
+            Err(_) => {
+                return text_response(StatusCode::BAD_REQUEST, "invalid or duplicate connection id");
+            }
+        };
+
+        let accept_key = derive_accept_key(ws_key.as_bytes());
+        let on_upgrade = hyper::upgrade::on(&mut req);
+        let allowlist = state.config.allowlist.clone();
+        let debug = state.config.debug;
+        let owner = username.clone();
+
+        tokio::spawn(async move {
+            let _guard = guard;
+            let Ok(upgraded) = on_upgrade.await else {
+                return;
+            };
+            let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+            let (mut ws_tx, ws_rx) = ws.split();
+
+            let writer_task = tokio::spawn(async move {
+                let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+                loop {
+                    tokio::select! {
+                        _ = ping_interval.tick() => {
+                            if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        maybe_chunk = out_rx.recv() => {
+                            let Some(chunk) = maybe_chunk else { break; };
+                            if ws_tx.send(Message::Binary(chunk.to_vec().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            if let Err(e) = run_tunnel(InboundSource::WebSocket(ws_rx), out_tx, allowlist, owner.clone(), debug).await {
+                if debug {
+                    eprintln!("[DEBUG] WebSocket session ended user={owner:?}: {e}");
+                }
+            }
+            writer_task.abort();
+        });
+
+        return Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(UPGRADE, "websocket")
+            .header(CONNECTION, "Upgrade")
+            .header("Sec-WebSocket-Accept", accept_key)
+            .body(empty_body())
+            .unwrap();
+    }
+
+    // Standard HTTP/1.1 streaming RDG_OUT_DATA
+    let (out_tx, out_rx) = mpsc::channel::<Bytes>(128);
+    let guard = match state
+        .sessions
+        .register(&conn_id, &username, client_ip, out_tx.clone(), false)
+    {
+        Ok(g) => g,
+        Err(SessionError::GlobalQuotaExceeded | SessionError::UserQuotaExceeded) => {
+            if state.config.debug {
+                eprintln!("[DEBUG] session quota exceeded user={username:?} ip={client_ip}");
+            }
+            return rate_limited_response(10);
+        }
+        Err(_) => {
+            return text_response(StatusCode::BAD_REQUEST, "invalid or duplicate connection id");
+        }
+    };
+
+    if out_tx.try_send(Bytes::from_static(PREAMBLE_BYTES)).is_err() {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR, "stream init failed");
+    }
+
+    if state.config.debug {
+        eprintln!("[DEBUG] {method} HTTP stream started user={username:?} connID={conn_id}");
+    }
+
+    let stream_body = ChannelBody {
+        rx: out_rx,
+        _guard: Some(guard),
+    }
+    .boxed();
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(SERVER, "Microsoft-HTTPAPI/2.0")
+        .header(DATE, http_date_now())
+        .body(stream_body)
+        .unwrap()
+}
+
+fn is_allowed_ws_origin(req: &Request<Incoming>, allow_origins: &[String]) -> bool {
+    let Some(origin) = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()) else {
+        // Native mstsc.exe does not send an Origin header.
+        return true;
+    };
+    let origin_lower = origin.trim().to_ascii_lowercase();
+    if !allow_origins.is_empty() {
+        return allow_origins.iter().any(|allowed| allowed == &origin_lower);
+    }
+    let Some(host) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let host_lower = host.trim().to_ascii_lowercase();
+    origin_lower == format!("https://{host_lower}") || origin_lower == format!("http://{host_lower}")
+}
+
+fn empty_body() -> BoxBody<Bytes, Infallible> {
+    Full::new(Bytes::new()).boxed()
+}
+
+fn text_response(status: StatusCode, msg: &'static str) -> Response<BoxBody<Bytes, Infallible>> {
+    Response::builder()
+        .status(status)
+        .header(SERVER, "Microsoft-HTTPAPI/2.0")
+        .header(CONTENT_LENGTH, msg.len().to_string())
+        .body(Full::new(Bytes::from_static(msg.as_bytes())).boxed())
+        .unwrap()
+}
+
+fn unauth_response(challenge: Option<&str>, allow_basic: bool) -> Response<BoxBody<Bytes, Infallible>> {
+    let mut builder = Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header(SERVER, "Microsoft-HTTPAPI/2.0")
+        .header(CONTENT_LENGTH, "0");
+
+    if let Some(cha) = challenge {
+        builder = builder.header(WWW_AUTHENTICATE, cha);
+    } else {
+        builder = builder.header(WWW_AUTHENTICATE, "NTLM");
+        if allow_basic {
+            builder = builder.header(WWW_AUTHENTICATE, r#"Basic realm="RDGW""#);
+        }
+    }
+
+    builder.body(empty_body()).unwrap()
+}
+
+fn rate_limited_response(retry_after_secs: u64) -> Response<BoxBody<Bytes, Infallible>> {
+    Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .header(SERVER, "Microsoft-HTTPAPI/2.0")
+        .header(RETRY_AFTER, retry_after_secs.to_string())
+        .header(CONTENT_LENGTH, "0")
+        .body(empty_body())
+        .unwrap()
+}
+
+fn http_date_now() -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    // 1970-01-01 was Thursday (index 4)
+    let wday = DAYS[(days + 4).rem_euclid(7) as usize];
+
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    let month = MONTHS[(m - 1) as usize];
+
+    format!("{wday}, {d:02} {month} {year:04} {hour:02}:{minute:02}:{second:02} GMT")
+}
