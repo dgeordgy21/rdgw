@@ -76,23 +76,21 @@ impl AuthService {
         };
 
         let Some((scheme, token)) = header.split_once(char::is_whitespace) else {
-            return self.fail_and_maybe_ban(
-                client_ip,
-                peer_ip,
-                conn_id,
-                None,
-                "malformed Authorization header",
-            );
+            if self.debug {
+                eprintln!(
+                    "[DEBUG] auth malformed Authorization header client_ip={client_ip} peer_ip={peer_ip} conn_id={conn_id}"
+                );
+            }
+            return AuthOutcome::Unauthorized;
         };
         let token = token.trim();
         if token.is_empty() {
-            return self.fail_and_maybe_ban(
-                client_ip,
-                peer_ip,
-                conn_id,
-                None,
-                "empty Authorization token",
-            );
+            if self.debug {
+                eprintln!(
+                    "[DEBUG] auth empty Authorization token client_ip={client_ip} peer_ip={peer_ip} conn_id={conn_id}"
+                );
+            }
+            return AuthOutcome::Unauthorized;
         }
 
         if scheme.eq_ignore_ascii_case("NTLM") {
@@ -105,22 +103,20 @@ impl AuthService {
             if self.allow_basic {
                 return self.handle_basic(client_ip, peer_ip, conn_id, token);
             }
-            return self.fail_and_maybe_ban(
-                client_ip,
-                peer_ip,
-                conn_id,
-                None,
-                "Basic authentication is disabled",
-            );
+            if self.debug {
+                eprintln!(
+                    "[DEBUG] auth Basic disabled, requesting NTLM client_ip={client_ip} peer_ip={peer_ip} conn_id={conn_id}"
+                );
+            }
+            return AuthOutcome::Unauthorized;
         }
 
-        self.fail_and_maybe_ban(
-            client_ip,
-            peer_ip,
-            conn_id,
-            None,
-            "unsupported authentication scheme",
-        )
+        if self.debug {
+            eprintln!(
+                "[DEBUG] auth unsupported scheme, requesting NTLM client_ip={client_ip} peer_ip={peer_ip} conn_id={conn_id}"
+            );
+        }
+        AuthOutcome::Unauthorized
     }
 
     fn handle_basic(
@@ -659,5 +655,29 @@ mod tests {
 
         let guard = auth.pending.lock().unwrap();
         assert_eq!(guard.len(), MAX_PENDING_PER_IP);
+    }
+
+    #[test]
+    fn does_not_ban_ip_for_unsupported_pre_credential_schemes() {
+        let auth = test_auth_service();
+        let ip: IpAddr = "198.51.100.88".parse().unwrap();
+        let cid = "{22222222-3333-4444-5555-666666666666}";
+
+        for _ in 0..5 {
+            assert!(matches!(
+                auth.authenticate_header(ip, ip, cid, "IN", Some("Bearer foo")),
+                AuthOutcome::Unauthorized
+            ));
+            assert!(matches!(
+                auth.authenticate_header(ip, ip, cid, "OUT", Some("Digest bar")),
+                AuthOutcome::Unauthorized
+            ));
+        }
+
+        // Real NTLM auth must still succeed without being banned
+        assert!(matches!(
+            run_client_ntlm(&auth, ip, cid, "alice", "Str0ng#Pass1"),
+            AuthOutcome::Authenticated(ref u) if u == "alice"
+        ));
     }
 }

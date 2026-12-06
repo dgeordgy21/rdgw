@@ -41,13 +41,18 @@ impl Config {
                 "RDGW_ALLOW_TARGETS is required (deny-by-default SSRF policy: specify allowed RDP IPs, CIDRs, or hostnames)".to_string(),
             );
         }
+        if allowlist.has_hostnames() {
+            eprintln!(
+                "[WARN] RDGW_ALLOW_TARGETS contains mutable DNS hostname(s); prefer static IPv4 addresses or narrow CIDRs to prevent DNS rebinding"
+            );
+        }
 
         let proxies_raw = env_or_default("RDGW_TRUSTED_PROXIES", "127.0.0.1/32,::1/128");
         let trusted_proxies = parse_ipnets(&proxies_raw)?;
 
         let max_global_sessions = parse_usize_env("RDGW_MAX_GLOBAL_SESSIONS", 64, 1, 4096)?;
         let max_user_sessions = parse_usize_env("RDGW_MAX_USER_SESSIONS", 2, 1, 128)?;
-        let auth_max_failures = parse_u32_env("RDGW_AUTH_MAX_FAILURES", 3, 1, 100)?;
+        let auth_max_failures = parse_u32_env("RDGW_AUTH_MAX_FAILURES", 5, 1, 100)?;
         let auth_window_secs = parse_u64_env("RDGW_AUTH_WINDOW_SECS", 60, 5, 3600)?;
         let auth_lockout_secs = parse_u64_env("RDGW_AUTH_LOCKOUT_SECS", 300, 10, 86400)?;
         let allow_basic = parse_bool_env("RDGW_ALLOW_BASIC", false);

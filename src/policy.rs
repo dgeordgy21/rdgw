@@ -47,6 +47,12 @@ impl TargetAllowlist {
         self.matchers.is_empty()
     }
 
+    pub fn has_hostnames(&self) -> bool {
+        self.matchers
+            .iter()
+            .any(|m| matches!(m, TargetMatcher::Host(_)))
+    }
+
     pub fn matches(&self, raw_host: &str, ip: Ipv4Addr) -> bool {
         if is_forbidden_ipv4(ip) {
             return false;

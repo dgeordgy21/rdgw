@@ -25,6 +25,7 @@ const MAX_RDP_READ_BUFFER: usize = 256 * 1024;
 const MAX_CHANNELS_PER_TUNNEL: usize = 5;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const UDP_PORT: u16 = 3391;
 
 pub enum InboundSource {
@@ -156,9 +157,14 @@ async fn write_http_packet(out: &mpsc::Sender<Bytes>, ptype: u8, body: &[u8]) ->
     pkt.extend_from_slice(&total_len.to_le_bytes());
     pkt.extend_from_slice(body);
 
-    out.send(pkt.freeze())
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "outbound stream closed"))
+    match tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, out.send(pkt.freeze())).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(io::Error::new(io::ErrorKind::BrokenPipe, "outbound stream closed")),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "outbound send timeout (stalled client)",
+        )),
+    }
 }
 
 fn parse_channel_target(body: &[u8]) -> io::Result<(String, u16)> {

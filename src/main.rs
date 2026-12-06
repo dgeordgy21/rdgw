@@ -333,6 +333,13 @@ async fn handle_http(
             .await
         {
             Ok(c) => c,
+            Err(SessionError::WaitersQuotaExceeded) => {
+                eprintln!(
+                    "[SECURITY] {method} WaitersQuotaExceeded client_ip={} peer_ip={} conn_id={conn_id}",
+                    addr.client_ip, addr.peer_ip
+                );
+                return rate_limited_response(5);
+            }
             Err(SessionError::NotFound) => {
                 if state.config.debug {
                     eprintln!(

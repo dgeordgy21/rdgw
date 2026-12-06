@@ -12,6 +12,7 @@ pub enum SessionError {
     DuplicateId,
     GlobalQuotaExceeded,
     UserQuotaExceeded,
+    WaitersQuotaExceeded,
     NotFound,
     AlreadyClaimed,
     OwnerMismatch,
@@ -132,6 +133,7 @@ impl SessionManager {
             return Err(SessionError::InvalidConnId);
         }
 
+        let max_waiters = self.max_global.saturating_mul(2).max(1);
         let deadline = Instant::now() + timeout;
         loop {
             let notify = {
@@ -151,6 +153,10 @@ impl SessionManager {
                     });
                 }
 
+                if !guard.waiters.contains_key(id) && guard.waiters.len() >= max_waiters {
+                    return Err(SessionError::WaitersQuotaExceeded);
+                }
+
                 guard
                     .waiters
                     .entry(id.to_string())
@@ -159,11 +165,32 @@ impl SessionManager {
             };
 
             let now = Instant::now();
-            if now >= deadline {
-                return Err(SessionError::NotFound);
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            if tokio::time::timeout(remaining, notify.notified()).await.is_err() {
+            if now >= deadline
+                || tokio::time::timeout(deadline.saturating_duration_since(now), notify.notified())
+                    .await
+                    .is_err()
+            {
+                let mut guard = self.inner.lock().expect("session mutex poisoned");
+                if let Some(entry) = guard.sessions.get_mut(id) {
+                    if entry.owner != owner || entry.client_ip != client_ip {
+                        return Err(SessionError::OwnerMismatch);
+                    }
+                    if entry.in_claimed {
+                        return Err(SessionError::AlreadyClaimed);
+                    }
+                    entry.in_claimed = true;
+                    return Ok(ClaimedSession {
+                        owner: entry.owner.clone(),
+                        out_tx: entry.out_tx.clone(),
+                    });
+                }
+                if guard
+                    .waiters
+                    .get(id)
+                    .is_some_and(|w| Arc::ptr_eq(w, &notify) && Arc::strong_count(w) <= 2)
+                {
+                    guard.waiters.remove(id);
+                }
                 return Err(SessionError::NotFound);
             }
         }
@@ -233,5 +260,43 @@ mod tests {
 
         drop(guard1);
         assert!(mgr.register(id2, "alice", ip, tx2, false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn limits_pending_waiters_and_cleans_up_on_timeout() {
+        let mgr = Arc::clone(&SessionManager::new(1, 1));
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+
+        let id1 = "{11111111-1111-1111-1111-111111111111}";
+        let id2 = "{22222222-2222-2222-2222-222222222222}";
+        let id3 = "{33333333-3333-3333-3333-333333333333}";
+
+        let m1 = Arc::clone(&mgr);
+        let h1 = tokio::spawn(async move {
+            m1.claim_in(id1, "alice", ip, Duration::from_millis(80)).await
+        });
+        let m2 = Arc::clone(&mgr);
+        let h2 = tokio::spawn(async move {
+            m2.claim_in(id2, "alice", ip, Duration::from_millis(80)).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(
+            mgr.claim_in(id3, "alice", ip, Duration::from_millis(80))
+                .await
+                .err(),
+            Some(SessionError::WaitersQuotaExceeded)
+        );
+
+        assert_eq!(h1.await.unwrap().err(), Some(SessionError::NotFound));
+        assert_eq!(h2.await.unwrap().err(), Some(SessionError::NotFound));
+
+        // Timed-out waiters must be cleaned up so new waiters can proceed.
+        assert_eq!(
+            mgr.claim_in(id3, "alice", ip, Duration::from_millis(10))
+                .await
+                .err(),
+            Some(SessionError::NotFound)
+        );
     }
 }
