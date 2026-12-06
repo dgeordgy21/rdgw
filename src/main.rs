@@ -269,8 +269,18 @@ async fn handle_http(
         .to_string();
 
     if state.config.debug {
+        let xff = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let xri = req
+            .headers()
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
         eprintln!(
-            "[DEBUG] http {method} {} client_ip={} peer_ip={} conn_id={conn_id:?} upgrade={:?} has_auth={}",
+            "[DEBUG] http {method} {} client_ip={} peer_ip={} xff={xff:?} xri={xri:?} conn_id={conn_id:?} upgrade={:?} has_auth={}",
             req.uri().path(),
             addr.client_ip,
             addr.peer_ip,
@@ -664,5 +674,16 @@ mod tests {
         let missing = resolve_client_addr(&HeaderMap::new(), "172.18.0.2".parse().unwrap(), &cfg);
         assert_eq!(missing.client_ip, "172.18.0.2".parse::<IpAddr>().unwrap());
         assert!(missing.missing_proxy_header);
+
+        // Specific reverse proxy IP (192.168.1.253) + Docker NAT hop (172.19.0.1) resolves LAN client
+        let specific_cfg = test_config("127.0.0.1/32,172.16.0.0/12,192.168.1.253/32");
+        let mut hop_headers = HeaderMap::new();
+        hop_headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("192.168.1.50, 172.19.0.1"),
+        );
+        hop_headers.insert("x-real-ip", HeaderValue::from_static("172.19.0.1"));
+        let resolved = resolve_client_addr(&hop_headers, "192.168.1.253".parse().unwrap(), &specific_cfg);
+        assert_eq!(resolved.client_ip, "192.168.1.50".parse::<IpAddr>().unwrap());
     }
 }
